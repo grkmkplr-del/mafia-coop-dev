@@ -1,0 +1,5 @@
+LIBRARY user32.dll
+EXPORTS
+  FindWindowExA@16
+  GetWindowThreadProcessId@8
+  SetWindowPos@28

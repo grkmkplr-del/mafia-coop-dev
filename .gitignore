@@ -1,0 +1,19 @@
+# Private / local only
+local/
+test-install/
+tools/
+
+# Game files and extracted game data (never commit)
+*.dta
+*.rar
+mission-scripts.zip
+
+# Build outputs
+mod/*.obj
+mod/*.lib
+mod/*.exp
+mod/*.pdb
+mod/coop_probe.asi
+
+# Logs
+*.log
