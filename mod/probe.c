@@ -166,7 +166,7 @@ static void cars_recv(void *buf, int len);
 static void install_car_hook(void);
 #define CARS_MAGIC 0x3256434Du /* "MCV2": the driven car's full state, the game's own save of it (vtbl+0x5C) */
 #define CAR_MAGIC 0x3156434Du /* "MCV1": the car my Tommy drives: name hash, world pos, rotation */
-typedef struct { u32 magic, seq, epoch, hash; float pos[3], rot[4]; u32 t, flags; float loc[3]; u32 cflags; u32 use[8]; } pkt_car; /* flags 1 = I ride, the peer drives; loc = my Tommy in the car's axes */
+typedef struct { u32 magic, seq, epoch, hash; float pos[3], rot[4]; u32 t, flags; float loc[3]; u32 cflags; u32 use[8]; u32 incar, seat; } pkt_car;   /* incar: ms I have been in this car */ /* flags 1 = I ride, the peer drives; loc = my Tommy in the car's axes */
 static void door_recv(void *buf, int len);
 #define DOOR_MAGIC 0x3244434Du /* "MCD2": a door changed (name hash, target state 0 = open, 1 = closed) */
 typedef struct { u32 magic, seq, epoch, hash, target; } pkt_door;
@@ -1009,7 +1009,17 @@ static void bones_apply(void) {
         }
     }
     g_bmatched = matched;
-    if (g_proxy && rdf(g_proxy + 0x690) && rdf(g_proxy + 0x690) < 64) ((void(__attribute__((fastcall)) *)(u32))0x00576040u)(g_proxy);
+    if (g_proxy && rdf(g_proxy + 0x690) && rdf(g_proxy + 0x690) < 64) {
+        /* 0.85: the proxy's hit spheres (+0x688 list, 0x576040 copies the bone positions into sphere+0x10) are solid for
+           cars: with the client seated in the host's car they sit inside it — "an invisible wall drops in front" the moment
+           the client's get-in animation ends (0.83 moved the puppet away but the spheres were already placed). While the
+           client sits in a car, its spheres go 1 km down. */
+        extern u32 g_pup_car, g_pup_car_t;
+        if (g_pup_car && GetTickCount() - g_pup_car_t < 600) {
+            u32 sb = rdf(g_proxy + 0x688), sn = rdf(g_proxy + 0x690);
+            for (u32 k = 0; sb && k < sn; k++) { u32 sp = rdf(sb + k * 4); if (sp && !IsBadReadPtr((void *)(sp + 0x10), 12)) ((float *)(sp + 0x10))[1] = -1000.0f; }
+        } else ((void(__attribute__((fastcall)) *)(u32))0x00576040u)(g_proxy);
+    }
 }
 static void log_skeleton(const char *what, u32 root) {
     u32 list[MAX_BONES], n = 0;
@@ -2112,7 +2122,7 @@ static int van_take(const char *b) {
    step 1: the car the peer drives (its Tommy+0x98 = car) follows the peer: its Update is suppressed while the stream is
    fresh and its frame is moved toward the received position and rotation (smoothed). */
 static u32 g_car_upd_orig, g_car_tx, g_car_rx;
-static struct { u32 actor, hash, last_rx; float a[7], b[7]; u32 ta, tb, final, cflags, npt; float pt[10][3]; u32 use[8]; float park[3]; u32 scanned; u32 nx; u32 xo[8]; float xl[8][3]; u32 xrot[8]; u32 st_rx, st_new, st_len, st_loads, st_lastlen; u8 st[8192]; } g_rc[4];   /* cars the peer drives */
+static struct { u32 actor, hash, last_rx; float a[7], b[7]; u32 ta, tb, final, cflags, npt; float pt[10][3]; u32 use[8]; float park[3]; u32 scanned; u32 nx; u32 xo[8]; float xl[8][3]; u32 xrot[8]; u32 st_rx, st_new, st_len, st_loads, st_lastlen, pdoors; u8 st[8192]; } g_rc[4];   /* cars the peer drives */
 static void rc_apply(int i, u32 now);
 static u32 g_send_car;   /* the car I stream as its driver */
 /* 0.66: the peer-driven car's Update runs again (0.56-0.65 skipped it: collision, shadow and "get in" points stayed where it
@@ -2130,6 +2140,7 @@ static void THISCALL car_update(u32 self, u32 dt) {
     }
     ((void(THISCALL *)(u32, u32))g_car_upd_orig)(self, dt);
 }
+static int g_passenger;   /* coop.ini passenger=1: while the peer drives, the other doors stay open (ride along) */
 static int g_def_allow; static u32 g_def_blocked; u32 g_def_block_now;
 static int rc_fed(u32 car);
 void deform_check(u32 sim) {   /* called from the stubs: block damage for stream-fed cars */
@@ -2170,6 +2181,28 @@ __attribute__((naked)) static void glass_stub(void) {   /* 0x4D6670: thiscall(si
         "xorl %eax, %eax\n\t"
         "ret $8\n\t");
 }
+/* passenger getting out: the player's get-out (0x594FA0) first requires car speed +0x60C below a limit, then, if the
+   engine runs (car+0xC9C), the key only switches the engine off (0x4CB5B0) and returns. A passenger's copy gets the
+   driver's running engine back with every state load, so it never gets out (0.85: only after the driver stops the engine
+   or leaves). For a player not in seat 0 the engine test is skipped: straight to the get-out at 0x59505F. */
+__attribute__((naked)) static void exit_stub(void) {
+    __asm__ volatile(
+        "cmpl $0, 0xac(%edi)\n\t"
+        "jne 1f\n\t"
+        "cmpb %bl, 0xc9c(%ecx)\n\t"
+        "je 1f\n\t"
+        "pushl $0x00595042\n\t"
+        "ret\n\t"
+        "1:\n\t"
+        "pushl $0x0059505F\n\t"
+        "ret\n\t");
+}
+static void install_exit_hook(void) {
+    u8 *a = (u8 *)0x0059503Au;
+    if (a[0] == 0x38 && a[1] == 0x99 && a[2] == 0x9C && a[3] == 0x0C && a[6] == 0x74 && a[7] == 0x1D) {
+        detour(0x0059503Au, 8, (void *)exit_stub); put("exit hook: passengers get out with the engine running\r\n");
+    } else put("exit hook: bytes differ, not installed\r\n");
+}
 static void install_damage_hooks(void) {
     u8 *a = (u8 *)0x004D5610u, *b = (u8 *)0x004D6670u;
     if (a[0] == 0x81 && a[1] == 0xEC && *(u32 *)(a + 2) == 0x160) detour(0x004D5610u, 6, (void *)deform_stub); else { put("damage hooks: deform bytes differ\r\n"); return; }
@@ -2184,7 +2217,8 @@ static void install_car_hook(void) {
     put("car hook: type-4 Update hooked\r\n");
 }
 /* the peer's Tommy inside a car: the puppet is placed from the car (not from the position stream), so it stays in the seat */
-static u32 g_pup_car, g_pup_car_t; static float g_pup_loc[3];
+u32 g_pup_car, g_pup_car_t; static u32 g_pup_ride, g_pup_seat; static float g_pup_loc[3];
+static u32 g_pxs_state, g_pxs_car, g_pxs_seat;
 /* a car's usable points ("get in" per door): car+0x21CC vector, stride 0xA0, item at +0x14 (pos = item+0), plus the
    extra item at base+0xEC. The car's Update keeps them on the car; with Update off (peer drives) we carry them ourselves. */
 static u32 car_pts(u32 car, float **out, u32 max) {
@@ -2430,8 +2464,12 @@ static void car_state_load(int i) {
     if (!car || n < 0x7B + 8) return;
     u8 *cp = g_rc[i].st + n - 0x7B;   /* the car part is the last 0x7B bytes */
     if (*(u16 *)cp != 3) { if (g_cars_bad++ < 5) put("CARS: car part version mismatch\r\n"); return; }
-    cp[3] = 1;                         /* doors off here while the peer drives (Load calls 0x429580(car, 1)) */
-    *(u32 *)(cp + 0x23) = 0;           /* ... and none registered */
+    if (g_rc[i].pdoors || (g_passenger && rdf(car + 0x21C0))) {   /* passenger test: keep my own door registration as it is */
+        cp[3] = 0; *(u32 *)(cp + 0x23) = rdf(car + 0x21C0);
+    } else {
+        cp[3] = 1;                         /* doors off here while the peer drives (Load calls 0x429580(car, 1)) */
+        *(u32 *)(cp + 0x23) = 0;           /* ... and none registered */
+    }
     cp[0x4C] = 0;                      /* unlocked (+0x20F6) */
     u8 keep215c = *(u8 *)(car + 0x215C);
     u8 *p = g_rc[i].st;
@@ -2441,7 +2479,27 @@ static void car_state_load(int i) {
        except during the first load of a stream and loads where the state grew (the driver's own new damage). */
     g_def_allow = g_rc[i].st_loads == 0 || n > g_rc[i].st_lastlen;
     g_rc[i].st_lastlen = n;
+    /* passenger test: the car Load empties every seat first (0x42BDC7 loop, 0x41D810(car, 0, seat, 0)) — that would throw
+       me out of the passenger seat 30 times a second. Jump over the loop to 0x42BDFD while loading. */
+    u8 *ls = (u8 *)0x0042BDC7u; u32 lold; int lp = 0;
+    if (g_passenger && ls[0] == 0x8B && ls[1] == 0x83 && VirtualProtect(ls, 6, 0x40, &lold)) {
+        ls[0] = 0xE9; *(u32 *)(ls + 1) = 0x0042BDFDu - (0x0042BDC7u + 5); ls[5] = 0x90; lp = 1;
+    }
+    /* passenger test: the doors other than the driver's are mine (I may be opening one to get out): keep their sim
+       entries (car+0xD14 vector, stride 0x24; +0x18 = opening) across the load. 0.76: a passenger could not get out
+       until the driver had left. */
+    static u8 dsave[16][0x24]; u32 db = rdf(car + 0xD14), de = rdf(car + 0xD18), dn = 0;
+    if (g_passenger && db && de > db && (de - db) / 0x24 <= 16 && !IsBadReadPtr((void *)db, de - db)) {
+        dn = (de - db) / 0x24;
+        for (u32 k = 0; k < dn; k++) for (u32 j = 0; j < 0x24; j++) dsave[k][j] = ((u8 *)db)[k * 0x24 + j];
+    }
+    /* riding: the game slid me into seat 0, so door 0 is mine too (0.78: still could not get out before the driver) */
+    u32 dfirst = 1;
+    { u32 g = rdf(0x0063788Cu), mm = g ? rdf(g + 0x24) : 0, me = mm ? rdf(mm + 0xE4) : 0; if (me && rdf(me + 0x98) == car && rdf(me + 0xAC) == 0) dfirst = 0; }
     u8 ok = ((u8(THISCALL *)(u32, u8 **))vfn(car, 0x60))(car, &p);
+    if (dn && rdf(car + 0xD14) == db && rdf(car + 0xD18) == de)
+        for (u32 k = dfirst; k < dn; k++) for (u32 j = 0; j < 0x24; j++) ((u8 *)db)[k * 0x24 + j] = dsave[k][j];
+    if (lp) { ls[0] = 0x8B; ls[1] = 0x83; ls[2] = 0xCC; ls[3] = 0x21; ls[4] = 0x00; ls[5] = 0x00; VirtualProtect(ls, 6, lold, &lold); }
     g_def_allow = 0;
     *(u8 *)(car + 0x215C) = keep215c;
     if (!ok && g_cars_bad++ < 5) put("CARS: load failed\r\n");
@@ -2457,6 +2515,7 @@ static int rc_fresh(u32 actor, u32 now) {
     return 0;
 }
 static u32 g_st_last, g_st_car, g_st_hash, g_st_out;
+static u32 g_peer_car, g_peer_car_t, g_peer_incar, g_peer_seat;   /* the car the peer sits in (riding or driving) */
 static void car_tick(u32 mission, u32 me) {
     static u32 last, seq, lastcar, lastmode, lastm, laste;
     u32 now = GetTickCount();
@@ -2476,7 +2535,25 @@ static void car_tick(u32 mission, u32 me) {
     car_snap_tick(mission, me, car);
     /* who drives: the one who was in first. The peer is already streaming this car -> I ride along (no car stream from me,
        my game's Update for it stays off, the car follows the peer). Both at once: the host keeps it, the client rides. */
-    int ride = car && rc_fresh(car, now) && (g_send_car != car || g_role == 1);
+    /* 0.78: who drives = who has been in the car longer (the peer reports its time in every packet, riding or not);
+       within 300 ms the host. 0.77 decided by "is the peer's stream fresh", which raced when both got in close together
+       (the host in the driver's seat could end up riding: "two in, the car does not move"). */
+    static u32 in_car, in_since;
+    if (car != in_car) { in_car = car; in_since = now; }
+    u32 my_in = car ? now - in_since : 0;
+    int ride = 0;
+    if (car && g_peer_car == car && now - g_peer_car_t < 600) {
+        /* 0.84: seats first — a peer in a passenger seat never drives; only when both claim seat 0 the time decides
+           (0.83: a host passenger who got in first "drove", so the client at the wheel was made to ride and even moved
+           out of seat 0: both on the same seat, getting out by odd doors, the car not moving) */
+        u32 pin = g_peer_incar + (now - g_peer_car_t), myseat = rdf(me + 0xAC);
+        if (g_peer_seat != 0) ride = myseat != 0;
+        else if (myseat != 0) ride = 1;
+        else ride = pin > my_in + 300 ? 1 : (my_in > pin + 300 ? 0 : g_role == 1);
+    } else if (car && rc_fresh(car, now) && g_send_car != car) ride = 1;
+    /* 0.81: a passenger (seat != 0) never takes over the car's stream, even when the driver gets out: the car is just parked
+       on both sides then (0.80: the passenger "drove" from the back and sent door 0 as occupied -> hijack an empty seat) */
+    if (car && rdf(me + 0xAC) != 0) ride = 1;
     if (!car) g_send_car = 0;
     else if (ride) g_send_car = 0;
     else g_send_car = car;
@@ -2488,6 +2565,94 @@ static void car_tick(u32 mission, u32 me) {
             if (dx * dx + dz * dz > 36.0f) { done = 1; put("(driver side) "); stale_scan(car, mp); }
         }
     }
+    /* riding: the game slid me into the empty seat 0 (it does not know the peer is at the wheel). Move me to a free seat:
+       empty seat 0, seat me in seat k (0x41D810(car, human, seat, 0)), human+0xAC = k. Else my game thinks I drive:
+       my keys fight the driver, and I can only get out once the driver stops the engine. */
+    {
+        static u32 reseated_car;
+        if (!car) reseated_car = 0;
+        if (g_passenger && car && ride && car != reseated_car && rdf(me + 0xAC) == 0) {
+            u32 b = rdf(car + 0x21CC), e = rdf(car + 0x21D0), n = b && e > b ? (e - b) / 0xA0 : 0;
+            if (n > 1 && rdf(b + 0x10) == me) {
+                for (u32 k = 1; k < n; k++) if (*(u8 *)(b + k * 0xA0 + 0xC) && !rdf(b + k * 0xA0 + 0x10)) {
+                    ((void(THISCALL *)(u32, u32, u32, u32))0x0041D810u)(car, 0, 0, 0);
+                    ((void(THISCALL *)(u32, u32, u32, u32))0x0041D810u)(car, me, k, 0);
+                    *(u32 *)(me + 0xAC) = k;
+                    put("CAR: riding, moved from seat 0 to seat "); putn(k); put("\r\n");
+                    break;
+                }
+                reseated_car = car;
+            }
+        }
+    }
+    /* host: the client rides in a car I drive -> seat its stand-in (proxy) in the client's seat, so my game counts it as a
+       passenger (not a body in the way, not a free seat) */
+    {
+        static u32 pcar, pseat;
+        /* 0.84 test: off. The host's car locks the moment the client is fully seated (it can still be driven if it was
+           already moving) — the proxy seating (0x41D810 + state 9) happens exactly then. */
+        u32 want = (0 && g_role == 0 && g_passenger && g_proxy && car && car == g_send_car && g_pup_car == car && now - g_pup_car_t < 600 && g_pup_ride) ? car : 0;
+        if (pcar && (want != pcar || g_pup_seat != pseat)) {
+            u32 b = rdf(pcar + 0x21CC);
+            if (b && !IsBadReadPtr((void *)pcar, 0x2300) && rdf(b + pseat * 0xA0 + 0x10) == g_proxy) ((void(THISCALL *)(u32, u32, u32, u32))0x0041D810u)(pcar, 0, pseat, 0);
+            if (g_proxy) { *(u32 *)(g_proxy + 0x40C) = g_pxs_state; *(u32 *)(g_proxy + 0x98) = g_pxs_car; *(u32 *)(g_proxy + 0xAC) = g_pxs_seat; }
+            put("CAR: proxy off seat "); putn(pseat); put("\r\n");
+            pcar = 0;
+        }
+        if (want && !pcar && g_pup_seat > 0) {
+            u32 b = rdf(car + 0x21CC), e = rdf(car + 0x21D0), n = b && e > b ? (e - b) / 0xA0 : 0;
+            if (g_pup_seat < n && *(u8 *)(b + g_pup_seat * 0xA0 + 0xC) && !rdf(b + g_pup_seat * 0xA0 + 0x10)) {
+                ((void(THISCALL *)(u32, u32, u32, u32))0x0041D810u)(car, g_proxy, g_pup_seat, 0);
+                pcar = car; pseat = g_pup_seat;
+                /* 0.81 RIDERDIFF: with the client aboard the host's car spins its wheels in place (+0x2214.. set) — the proxy's
+                   body sits inside the car. Make it a real occupant: state 9 (in a car, as the passenger's own Tommy
+                   shows), +0x98 = the car, +0xAC = the seat; restored when it gets out. */
+                g_pxs_state = rdf(g_proxy + 0x40C); g_pxs_car = rdf(g_proxy + 0x98); g_pxs_seat = rdf(g_proxy + 0xAC);
+                *(u32 *)(g_proxy + 0x40C) = 9; *(u32 *)(g_proxy + 0x98) = car; *(u32 *)(g_proxy + 0xAC) = pseat;
+                put("CAR: proxy seated in seat "); putn(pseat); put("\r\n");
+            }
+        }
+    }
+    {   /* driver side: what changes in my car when the peer gets in as a passenger? (0.80: host cannot drive then) */
+        static u8 snap[0x2300]; static u32 snap_car, snap_t, rider_t, done_car;
+        int rider = car && !ride && g_pup_car == car && g_pup_ride && now - g_pup_car_t < 600;
+        if (car && !ride && !rider && now - snap_t > 500 && !IsBadReadPtr((void *)car, 0x2300)) {
+            for (u32 k = 0; k < 0x2300; k++) snap[k] = ((u8 *)car)[k];
+            snap_car = car; snap_t = now; rider_t = 0;
+        }
+        if (rider && !rider_t) rider_t = now;
+        if (rider && rider_t && now - rider_t > 2500 && snap_car == car && done_car != car) {
+            done_car = car; u32 lines = 0;
+            put("RIDERDIFF (my car, before the passenger vs 2.5 s after)\r\n");
+            for (u32 k = 0; k < 0x2300 / 4 && lines < 150; k++) {
+                u32 a = ((u32 *)snap)[k], b = ((u32 *)car)[k];
+                if (a == b) continue;
+                if (k * 4 >= 0x70 && k * 4 < 0x70 + 0x1F00) {
+                    float fa = *(float *)&a, fb = *(float *)&b;
+                    if ((a & 0x7F800000u) && (b & 0x7F800000u) && fa > -1e6f && fa < 1e6f && fb > -1e6f && fb < 1e6f) continue;
+                }
+                lines++; put("  +"); putx(k * 4); put(" "); putx(a); put(" -> "); putx(b); put("\r\n");
+            }
+            u32 b0 = rdf(car + 0x21CC), e0 = rdf(car + 0x21D0), db = rdf(car + 0xD14), de = rdf(car + 0xD18);
+            put("  seats:"); for (u32 k = 0; b0 && k < (e0 - b0) / 0xA0 && k < 6; k++) { put(" "); putx(rdf(b0 + k * 0xA0 + 0x10)); }
+            put(" doors:"); for (u32 k = 0; db && k < (de - db) / 0x24 && k < 6; k++) { put(" "); putf(*(float *)(db + k * 0x24 + 0x18)); }
+            put("\r\n");
+        }
+    }
+    if (car && ride) {   /* passenger diagnostics, once a second */
+        static u32 dl;
+        if (now - dl > 1000) {
+            dl = now;
+            u32 b = rdf(car + 0x21CC), e = rdf(car + 0x21D0), db = rdf(car + 0xD14), de = rdf(car + 0xD18);
+            put("RIDE: seat="); putn(rdf(me + 0xAC)); put(" st="); putn(rdf(me + 0x40C)); put(" occ:");
+            for (u32 k = 0; b && k < (e - b) / 0xA0 && k < 6; k++) { put(" "); putx(rdf(b + k * 0xA0 + 0x10)); }
+            put(" doors:");
+            for (u32 k = 0; db && k < (de - db) / 0x24 && k < 6; k++) { put(" "); putf(*(float *)(db + k * 0x24 + 0x18)); }
+            int fi = -1; for (int k = 0; k < 4; k++) if (g_rc[k].actor == car) fi = k;
+            put(" rx="); putn(fi >= 0 ? now - g_rc[fi].last_rx : 99999); put(" st_rx="); putn(fi >= 0 ? now - g_rc[fi].st_rx : 99999);
+            put("\r\n");
+        }
+    }
     if (car && (u32)(ride + 1) != lastmode) { lastmode = (u32)(ride + 1); put(ride ? "CAR: riding with the peer\r\n" : "CAR: I drive\r\n"); }
     if (!car) lastmode = 0;
     if (car && now - last >= 33) {
@@ -2497,7 +2662,7 @@ static void car_tick(u32 mission, u32 me) {
             pkt_car c; c.magic = CAR_MAGIC; c.seq = ++seq; c.epoch = g_role == 0 ? g_epoch : g_host_epoch; c.hash = str_hash(frame_name(f));
             for (int k = 0; k < 3; k++) c.pos[k] = ((float *)(f + 0x40))[k];
             for (int k = 0; k < 4; k++) c.rot[k] = ((float *)(f + 0x9C))[k];
-            c.t = now; c.flags = ride ? 1 : 0; c.cflags = rdf(car + 0x18C);
+            c.t = now; c.flags = ride ? 1 : 0; c.cflags = rdf(car + 0x18C); c.incar = my_in; c.seat = rdf(me + 0xAC);
             for (int k = 0; k < 8; k++) c.use[k] = rdf(car + k_use_off[k]);
             c.loc[0] = c.loc[1] = c.loc[2] = 0;
             if (tf) {   /* my Tommy relative to the car, in the car's own axes (world matrix rows at +0x10/+0x20/+0x30) */
@@ -2558,6 +2723,7 @@ static void car_tick(u32 mission, u32 me) {
             {
                 u32 a = g_rc[i].actor, m0 = rdf(a + 0x21C0);
                 *(u8 *)(a + 0x20F4) = 0; g_rc[i].st_rx = 0;
+                if (g_rc[i].pdoors) { *(u32 *)(a + 0x21C0) &= ~1u; g_rc[i].pdoors = 0; }   /* door 0 really is off the list */
                 if (!g_rc[i].st_loads) ((void(THISCALL *)(u32, u32))0x004C31E0u)(a + 0x70, 0);
                 ((void(THISCALL *)(u32, u32))0x00429580u)(a, 1);
                 u32 m1 = rdf(a + 0x21C0);
@@ -2574,6 +2740,9 @@ static void car_tick(u32 mission, u32 me) {
             float *cw = (float *)(f + 0x10), w[3];
             for (int k = 0; k < 3; k++) w[k] = cw[12 + k] + g_pup_loc[0] * cw[k] + g_pup_loc[1] * cw[4 + k] + g_pup_loc[2] * cw[8 + k];
             float v[3] = { w[0] - g_sector_off[0], w[1] - g_sector_off[1], w[2] - g_sector_off[2] };
+            /* 0.83 test: host, the client rides in the car I drive -> its puppet (the proxy's body) goes 50 m under the
+               car too (invisible). If the host can drive then, the body in the seat is what holds the car. */
+            if (0 && g_role == 0 && g_proxy && g_pup_ride && g_pup_car == g_send_car && g_send_car) v[1] -= 50.0f;   /* 0.83 test: not it */
             if (g_rotate) ((frame_set_rot_t)FN_SET_ROT)(g_puppet, (float *)(f + 0x9C));
             ((frame_set_pos_t)FN_SET_POS)(g_puppet, v);
             /* the proxy actor (host) is solid: in the seat it blocks the car it sits in (0.59: "both in, the car does not
@@ -2602,11 +2771,20 @@ static void car_recv(void *buf, int len) {
     static u32 last_seq;
     if (len != (int)sizeof(pkt_car) || c->seq <= last_seq) return;
     last_seq = c->seq;
-    if (g_reload_t || c->epoch != (g_role == 0 ? g_epoch : g_host_epoch)) return;   /* from before a retry */
+    if (g_reload_t || c->epoch != (g_role == 0 ? g_epoch : g_host_epoch)) {   /* from before a retry */
+        static u32 lastlog; if (GetTickCount() - lastlog > 5000) { lastlog = GetTickCount(); put("CAR: dropped, epoch "); putn(c->epoch); put(" mine "); putn(g_role == 0 ? g_epoch : g_host_epoch); put(" reload="); putn(g_reload_t ? 1 : 0); put("\r\n"); }
+        return;
+    }
     u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0;
     if (!m) return;
     int slot = -1;
     for (int i = 0; i < 4; i++) if (g_rc[i].actor && g_rc[i].hash == c->hash) { slot = i; break; }
+    {   /* which car the peer sits in, and for how long (decides who drives) — needs the actor: by slot, or my own car */
+        u32 me = rdf(m + 0xE4), mc = me ? rdf(me + 0x98) : 0, pc = slot >= 0 ? g_rc[slot].actor : 0;
+        if (!pc && mc && str_hash(frame_name(rdf(mc + 0x68))) == c->hash) pc = mc;
+        if (pc) { g_peer_car = pc; g_peer_car_t = GetTickCount(); g_peer_incar = c->incar; g_peer_seat = c->seat; }
+    }
+    g_pup_ride = c->flags & 1; g_pup_seat = c->seat;
     if (slot >= 0 && (c->flags & 1)) {   /* the peer rides in a car I drive: only seat the puppet */
         g_pup_car = g_rc[slot].actor; g_pup_car_t = GetTickCount(); for (int k = 0; k < 3; k++) g_pup_loc[k] = c->loc[k];
         return;
@@ -2614,7 +2792,31 @@ static void car_recv(void *buf, int len) {
     if (slot < 0) {
         static u32 acts[1024]; u32 n = npc_list(m, acts, 1024), found = 0;
         for (u32 i = 0; i < n; i++) if (rdf(acts[i] + 0x10) == 4 && str_hash(frame_name(rdf(acts[i] + 0x68))) == c->hash) { found = acts[i]; break; }
-        if (!found) { if (g_car_rx++ < 20) put("CAR: peer drives a car I do not have\r\n"); return; }
+        if (!found) {   /* not in the actor list (garage cars g_car_*): find it through its door points on the usable list —
+                           every item there that holds a pointer to a car (vtable 0x623618) */
+            u32 lb = rdf(m + 0x29F0), le = rdf(m + 0x29F4);
+            if (lb && le > lb && (le - lb) / 4 < 8192)
+                for (u32 a = lb; a < le && !found; a += 4) {
+                    u32 it = rdf(a);
+                    if (!it || IsBadReadPtr((void *)it, 0x40)) continue;
+                    for (u32 k = 0; k < 16 && !found; k++) {
+                        u32 q = rdf(it + k * 4);
+                        if (q < 0x01000000u || q > 0x7FFE0000u || (q & 3) || IsBadReadPtr((void *)q, 0x70)) continue;
+                        if (rdf(q) == 0x00623618u && rdf(q + 0x10) == 4 && str_hash(frame_name(rdf(q + 0x68))) == c->hash) {
+                            found = q;
+                            static u32 logged; if (logged++ < 10) { put("CAR: found through the usable list (item +"); putx(k * 4); put(")\r\n"); }
+                        }
+                    }
+                }
+        }
+        if (!found) {   /* not in the actor list (garage cars?): try the car I sit in */
+            u32 me = rdf(m + 0xE4), mc = me ? rdf(me + 0x98) : 0;
+            if (mc && rdf(mc + 0x10) == 4 && str_hash(frame_name(rdf(mc + 0x68))) == c->hash) found = mc;
+        }
+        if (!found) {
+            static u32 lastlog, lasth; if (c->hash != lasth || GetTickCount() - lastlog > 5000) { lastlog = GetTickCount(); lasth = c->hash; put("CAR: peer drives a car I do not have (list "); putn(n); put(")\r\n"); }
+            return;
+        }
         if (c->flags & 1) { g_pup_car = found; g_pup_car_t = GetTickCount(); for (int k = 0; k < 3; k++) g_pup_loc[k] = c->loc[k]; return; }
         for (int i = 0; i < 4; i++) if (!g_rc[i].actor || GetTickCount() - g_rc[i].last_rx > 5000) { slot = i; break; }
         if (slot < 0) slot = 0;
@@ -2623,7 +2825,7 @@ static void car_recv(void *buf, int len) {
     }
     u32 now = GetTickCount();
     g_pup_car = g_rc[slot].actor; g_pup_car_t = now; for (int k = 0; k < 3; k++) g_pup_loc[k] = c->loc[k];
-    if (g_role == 0 && g_rc[slot].actor == g_send_car) return;   /* both got in at once: the host drives, ignore the client's car */
+    if (g_rc[slot].actor == g_send_car) return;   /* I drive it (the peer will see it rides and switch) */
     float v[7] = {c->pos[0], c->pos[1], c->pos[2], c->rot[0], c->rot[1], c->rot[2], c->rot[3]};
     if (!g_rc[slot].last_rx || now - g_rc[slot].last_rx > 600) { for (int k = 0; k < 7; k++) g_rc[slot].a[k] = v[k]; g_rc[slot].ta = now - 33; }
     else { u32 f = rdf(g_rc[slot].actor + 0x68); float cur[7]; for (int k = 0; k < 3; k++) cur[k] = ((float *)(f + 0x80))[k]; for (int k = 0; k < 4; k++) cur[3 + k] = ((float *)(f + 0x9C))[k]; for (int k = 0; k < 7; k++) g_rc[slot].a[k] = cur[k]; g_rc[slot].ta = g_rc[slot].tb; }
@@ -2634,9 +2836,22 @@ static void car_recv(void *buf, int len) {
         g_rc[slot].st_loads = 0; g_rc[slot].st_lastlen = 0;
         {   /* the peer is at the wheel: no "get in" here until it gets out (unless I am already inside) */
             u32 me = rdf(m + 0xE4);
+            g_rc[slot].pdoors = 0;
             if (g_rc[slot].actor != g_send_car && (!me || rdf(me + 0x98) != g_rc[slot].actor)) {
-                ((void(THISCALL *)(u32, u32))0x00429580u)(g_rc[slot].actor, 1);
-                put("CAR: peer at the wheel, doors closed here\r\n");
+                u32 a = g_rc[slot].actor, b = rdf(a + 0x21CC);
+                if (g_passenger && b && rdf(a + 0x21D0) - b >= 2 * 0xA0) {
+                    /* passenger test: every door registered, then the driver's door (seat 0, item at entry 0 + 0x14) taken
+                       off the usable list by hand; its mask bit stays set so the game's 0x429580(car, 0) leaves it off */
+                    ((void(THISCALL *)(u32, u32))0x00429580u)(a, 0);
+                    if (rdf(a + 0x21C0) & 1) {
+                        ((void(THISCALL *)(u32, u32))0x0055DF10u)(m + 0x29EC, b + 0x14);
+                        g_rc[slot].pdoors = 1;
+                    }
+                    put("CAR: peer at the wheel, driver's door closed, others open (mask "); putx(rdf(a + 0x21C0)); put(")\r\n");
+                } else {
+                    ((void(THISCALL *)(u32, u32))0x00429580u)(a, 1);
+                    put("CAR: peer at the wheel, doors closed here\r\n");
+                }
             }
         } car_pos_scan(g_rc[slot].actor); put("CAR: points="); putn(g_rc[slot].npt); put(" stream start, flags mine="); putx(rdf(g_rc[slot].actor + 0x18C)); put(" peer="); putx(c->cflags); put("\r\n"); }
     g_rc[slot].cflags = c->cflags;
@@ -3016,7 +3231,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    put("coop_probe 0.75 pid="); putn(GetCurrentProcessId());
+    put("coop_probe 0.86 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);
@@ -3044,6 +3259,7 @@ static void start(HANDLE self) {
     g_proxy_type = cfg("proxy_type", 27) == 2 ? 2 : 27;
     g_provoke_on = cfg("provoke", 0);
     g_items_on = cfg("items", 1);
+    g_passenger = cfg("passenger", 0);
     g_rotate = cfg("rotate", 1);
     g_send_ms = cfg("send_ms", 16);
     g_bones_on = cfg("bones", 1);
@@ -3086,6 +3302,7 @@ static void start(HANDLE self) {
     install_item_hooks();
     install_car_hook();
     install_damage_hooks();
+    if (g_passenger) install_exit_hook();
     put("detour base "); put(a ? "ok" : "FAILED"); put(", enemy "); put(b ? "ok" : "FAILED"); put("\r\n");
     flush();
 }
