@@ -15,6 +15,7 @@ A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays th
 - **Mission NPCs** are owned by the host and streamed to the client: movement, animation, health, death.
 - **Combat.** Hits from the client reach the host's enemies and the other way round. Enemies react to both players. Shared game over and **Retry** on both sides.
 - **World items.** Ground weapons and pickups are shared: what one player takes is gone for the other. Doors are synced.
+- **Weapon sharing.** Players can throw weapons to each other and pick them up; weapons can be shared between players.
 - **Cars.** Full car state (position, physics, damage, locks, picklock) synced. Either player can drive, the other can **ride as passenger**. Garage cars included.
 - **Traffic.** Host traffic and car paint are mirrored on the client. Stealing a traffic car and pulling the driver out work on both sides.
 - **Pedestrians.** Street pedestrians mirrored with the same skins, states (walking, crouching, lying) and deaths. Client hits on pedestrians reach the host.
