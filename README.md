@@ -67,7 +67,7 @@ None. The mod is written from scratch against the game's own functions, found wi
 
 ## License
 
-© 2026 grkmkplr-del. **All rights reserved.**
+© 2026 Görkem Köprülü. **All rights reserved.**
 
 This repository is private. Until the author publishes it, no part of it may be copied, used, redistributed or released under another name. The planned license at public release is MIT.
 
