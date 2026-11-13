@@ -19,7 +19,7 @@ A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays th
 - **Traffic.** Host traffic and car paint are mirrored on the client. Stealing a traffic car and pulling the driver out work on both sides.
 - **Pedestrians.** Street pedestrians mirrored with the same skins, states (walking, crouching, lying) and deaths. Client hits on pedestrians reach the host.
 - **Police.** Arrest with shared Retry, police pool and roadblock cops mirrored, client crimes reported to the host's police (in progress).
-- **Mission / story co-op** as a whole: ~20%.
+- **Mission / story co-op** as a whole: in progress.
 
 ## Limitations (current build)
 
