@@ -174,6 +174,10 @@ static void pcar_recv(void *buf, int len);
 static void rb_recv(void *buf, int len);
 static void rbc_recv(void *buf, int len);
 static void crime_recv(void *buf, int len);
+#define WS_MAGIC 0x3153574Du /* "MWS1": host -> client, the proxy's police entry (wanted state, for the client's HUD) (0.149) */
+static void ws_recv(void *buf, int len);
+#define AR_MAGIC 0x3152414Du /* "MAR1": host -> client, a host cop arrests / fines the client (0.148) */
+static void ar_recv(void *buf, int len);
 #define CX_MAGIC 0x3158434Du /* "MCX1": client -> host, one of its police reporter calls about its player (0.145) */
 static void cx_recv(void *buf, int len);
 #define CRIME_MAGIC 0x3152434Du /* "MCR1": client -> host, its police state (crime level) for the proxy */
@@ -740,6 +744,8 @@ static void net_tick(u32 now, float *pos, float *rot, const char *sector) {
         if (magic == RBC_MAGIC) { rbc_recv(rbuf, n); continue; }
         if (magic == CRIME_MAGIC) { crime_recv(rbuf, n); continue; }
         if (magic == CX_MAGIC) { cx_recv(rbuf, n); continue; }
+        if (magic == AR_MAGIC) { ar_recv(rbuf, n); continue; }
+        if (magic == WS_MAGIC) { ws_recv(rbuf, n); continue; }
         if (magic == DRV_MAGIC || magic == DRV2_MAGIC) { drv_recv(rbuf, n); continue; }
         if (magic == DM_MAGIC) { dm_recv(rbuf, n); continue; }
         if (magic == DEAD_MAGIC) { dead_recv(rbuf, n); continue; }
@@ -3550,6 +3556,56 @@ static void install_cxw_hook(void) {
     const u8 *q = (const u8 *)0x0049AACAu; int ok = 1; for (int k = 0; k < 7; k++) if (q[k] != pr[k]) ok = 0;
     put("CX: weapon check 0x49aaca"); put(ok && detour(0x0049AACAu, 7, (void *)cxw_stub) ? " hooked\r\n" : " NOT hooked (bytes)\r\n");
 }
+/* 0.148: the cop's arrest action (state code ~0x517180, cop = esi, action = edi, target = [edi+0x58], [edi+0x44] 0 = arrest,
+   1 = fine) plays "PolicajtZatykany.I3D" / "PolicajtPokutovany.I3D" on the target (0x585E80), switches the camera to the
+   arrest view (0x5F3A70(cam, cop, target), 0x5171A8) and for an arrest starts the 12 s game-over countdown 0x53CBE0 on
+   0x646D10 (0x51725B). With the proxy as target the host's camera froze and the host got the game over. Host: for the
+   proxy both are skipped and "MAR1" {kind, cop name} goes to the client, which runs the same on its own player. */
+typedef struct { u32 magic, epoch, kind; char cop[32]; } pkt_ar;
+static u32 g_ar_go_t;
+static void arrested(u32 caller);
+void __attribute__((cdecl)) ar_host(u32 cop, u32 act) {
+    if (g_sock == 0xFFFFFFFFu) return;
+    pkt_ar pk; pk.magic = AR_MAGIC; pk.epoch = g_epoch; pk.kind = rdf(act + 0x44);
+    for (int i = 0; i < 32; i++) pk.cop[i] = 0;
+    if (okp(cop, 0x70) && okp(rdf(cop + 0x68), 0x130)) { const char *n = drv_orig_name(cop, frame_name(rdf(cop + 0x68))); for (int i = 0; i < 31 && n[i]; i++) pk.cop[i] = n[i]; }
+    sendto(g_sock, (const char *)&pk, sizeof(pk), 0, &g_peer, sizeof(g_peer));
+    put("ARREST: my cop \""); put(pk.cop); put(pk.kind ? "\" fines" : "\" arrests"); put(" the client -> sent; my camera and game over skipped\r\n");
+}
+__attribute__((naked)) static void ar_stub1(void) {   /* at 0x5171A8 (10 bytes) */
+    __asm__ volatile("movl 0x58(%edi), %eax\n\t" "cmpl _g_cxw_proxy, %eax\n\t" "jne 1f\n\t" "testl %eax, %eax\n\t" "je 1f\n\t"
+        "pushal\n\t" "pushl %edi\n\t" "pushl %esi\n\t" "call _ar_host\n\t" "addl $8, %esp\n\t" "popal\n\t" "pushl $0x005171C6\n\t" "ret\n\t"
+        "1:\n\t" "movl 0x58(%edi), %ecx\n\t" "pushl %ecx\n\t" "movl 0x0063788C, %ecx\n\t" "pushl $0x005171B2\n\t" "ret\n\t");
+}
+__attribute__((naked)) static void ar_stub2(void) {   /* at 0x51725B (10 bytes) */
+    __asm__ volatile("movl 0x58(%edi), %eax\n\t" "cmpl _g_cxw_proxy, %eax\n\t" "jne 1f\n\t" "testl %eax, %eax\n\t" "jne 2f\n\t"
+        "1:\n\t" "movl $0x00646D10, %ecx\n\t" "movl $0x0053CBE0, %eax\n\t" "call *%eax\n\t" "2:\n\t" "pushl $0x00517265\n\t" "ret\n\t");
+}
+static void install_ar_hooks(void) {
+    static const u8 p1[10] = { 0x8B, 0x4F, 0x58, 0x51, 0x8B, 0x0D, 0x8C, 0x78, 0x63, 0x00 }, p2[10] = { 0xB9, 0x10, 0x6D, 0x64, 0x00, 0xE8, 0x7B, 0x59, 0x02, 0x00 };
+    int ok1 = 1, ok2 = 1; for (int k = 0; k < 10; k++) { if (((u8 *)0x005171A8u)[k] != p1[k]) ok1 = 0; if (((u8 *)0x0051725Bu)[k] != p2[k]) ok2 = 0; }
+    if (g_role != 0) { put("ARREST hooks: client, not needed\r\n"); return; }
+    if (ok1 && ok2) { detour(0x005171A8u, 10, (void *)ar_stub1); detour(0x0051725Bu, 10, (void *)ar_stub2); put("ARREST hooks: installed\r\n"); }
+    else put("ARREST hooks: NOT installed (bytes)\r\n");
+}
+static void ar_recv(void *buf, int len) {
+    pkt_ar *pk = (pkt_ar *)buf;
+    if (g_role != 1 || len != (int)sizeof(pkt_ar) || pk->epoch != g_host_epoch) return;
+    pk->cop[31] = 0;
+    u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0;
+    if (!okp(me, 0x700)) return;
+    u32 cop = 0, h = str_hash(pk->cop);
+    for (int i = 0; i < DRVN && !cop; i++) { u32 a = g_drv_act[i]; if (a && !IsBadReadPtr((void *)a, 0x700) && rdf(a) == g_drv_vt[i] && okp(rdf(a + 0x68), 0x130) && str_hash(frame_name(rdf(a + 0x68))) == h) cop = a; }
+    put("ARREST: the host's cop \""); put(pk->cop); put(pk->kind ? "\" fines me" : "\" arrests me"); put(cop ? " (my cop found)\r\n" : " (my cop NOT found, no camera)\r\n");
+    if (pk->kind == 0) ((void(__attribute__((fastcall)) *)(u32))0x00585C60u)(me);
+    ((u32(THISCALL *)(u32, const char *, u32, u32))0x00585E80u)(me, pk->kind ? "PolicajtPokutovany.I3D" : "PolicajtZatykany.I3D", 1, 1);
+    if (cop) {
+        u32 x = ((u32(THISCALL *)(u32))0x0047AE50u)(g); u32 cam = x ? ((u32(THISCALL *)(u32))0x0047B510u)(x) : 0;
+        if (cam) ((void(THISCALL *)(u32, u32, u32))0x005F3A70u)(cam, cop, me);
+    }
+    /* 0.149: no 0x53CBE0 here: its countdown opens the game-over menu (Retry) on the client. After the anim: as arrested() */
+    if (pk->kind == 0) g_ar_go_t = GetTickCount() + 7000;
+}
 typedef struct { u32 magic, epoch; u16 f8, fa; u32 fc, f28; u16 f3c, f3e; u8 f50, f51, pad[2]; } pkt_crime;
 static u32 pol_entry(u32 actor) {
     u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m || !actor) return 0;
@@ -3558,11 +3614,50 @@ static u32 pol_entry(u32 actor) {
     for (u32 a = b; a < e; a += 4) { u32 en = rdf(a); if (okp(en, 0x80) && rdf(en) == actor) return en; }
     return 0;
 }
+/* 0.149: HUD. The handcuff icon (0x47A300 on 0x6BF980, shown while 0x6C3A24 bit 0x4000000) is driven in 0x49A300 from
+   the PLAYER's own police entry; the client's stays at level 0 (its police never see it). The host sends the proxy's
+   entry; the client shows the icon from it (same formula as 0x49B4xx). */
+typedef struct { u32 magic, epoch; u16 f8, f3c; u8 f50, f51, pad[2]; } pkt_ws;
+static pkt_ws g_ws; static u32 g_ws_t;
+static void ws_recv(void *buf, int len) {
+    pkt_ws *pk = (pkt_ws *)buf;
+    if (g_role != 1 || len != (int)sizeof(pkt_ws) || pk->epoch != g_host_epoch) return;
+    if (pk->f3c != g_ws.f3c) { put("HUD: host says my wanted level is "); putn(pk->f3c); put("\r\n"); }
+    g_ws = *pk; g_ws_t = GetTickCount();
+}
+static void ws_hud(u32 now) {
+    if (g_role != 1 || !g_ws_t || now - g_ws_t > 1500 || g_dark) return;
+    u32 v = g_ws.f3c;
+    if ((g_ws.f8 & 0x4000) && g_ws.f50 && v < 2) v = 2;
+    if ((g_ws.f8 & 0x2000) && v <= 2) v = 3;
+    if (!v) return;
+    if (g_ws.f50) v += 3;
+    u32 icon = v > 3 ? v - 3 : v;
+    if (g_ws.f51) icon = 4;
+    *(u32 *)0x006C3A24u |= 0x04000000u;
+    ((void(THISCALL *)(u32, u32, float))0x0047A300u)(0x006BF980u, icon, 1.0f);
+}
+static void ws_send(u32 now, u32 m) {
+    static u32 last, lastl;
+    if (g_role != 0 || !g_proxy || now - last < 250) return;
+    u32 en = pol_entry(g_proxy); if (!en) return;
+    last = now;
+    pkt_ws pk = { WS_MAGIC, g_epoch, *(u16 *)(en + 0x8), *(u16 *)(en + 0x3C), *(u8 *)(en + 0x50), *(u8 *)(en + 0x51), {0, 0} };
+    if (pk.f3c != lastl) { lastl = pk.f3c; put("HUD: the client's wanted level is "); putn(pk.f3c); put(" -> client\r\n"); }
+    sendto(g_sock, (const char *)&pk, sizeof(pk), 0, &g_peer, sizeof(g_peer));
+    (void)m;
+}
 static void crime_tick(u32 now) {
     static u32 last, lastsig, lastsend, regd_for;
-    if (g_sock == 0xFFFFFFFFu || now - last < 250) return;
+    if (g_sock == 0xFFFFFFFFu) return;
+    if (g_role == 1) {
+        if (g_ar_go_t && (int)(now - g_ar_go_t) >= 0) { g_ar_go_t = 0; arrested(0x0049A459u); }
+        ws_hud(now);
+    }
+    if (now - last < 250) return;
     last = now;
     u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m) return;
+    if (g_role == 0) ws_send(now, m);
     if (g_role == 0 && g_cxw_wpn && now - g_cxw_t > 2500) g_cxw_wpn = 0;
     if (g_role == 0) {   /* register the proxy as a watched actor once the police run */
         if (g_proxy && *(u8 *)(m + 0x2DA0) && !pol_entry(g_proxy) && regd_for != g_proxy) {
@@ -5442,7 +5537,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    put("coop_probe 0.147 pid="); putn(GetCurrentProcessId());
+    put("coop_probe 0.149 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);
@@ -5522,6 +5617,7 @@ static void start(HANDLE self) {
     install_aa_hook();
     install_cx_hooks();
     install_cxw_hook();
+    install_ar_hooks();
     if (g_role == 1) {   /* 0.126: the police manager's chase-car maker 0x4B8940 (ret 0x10; fills the caller's list, empty if
                             it returns at once) off on the client: with the mirrored traffic it converted the same police car
                             again and again (0.125: "Police auto0..9" in 2 s, ~30 cops out of one car) */
