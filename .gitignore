@@ -1,12 +1,12 @@
 # Private / local only
-local/
+local/draft-message-to-MrMntys.md
 test-install/
 tools/
 
 # Game files and extracted game data (never commit)
 *.dta
 *.rar
-mission-scripts.zip
+local/re/
 
 # Build outputs
 mod/*.obj
