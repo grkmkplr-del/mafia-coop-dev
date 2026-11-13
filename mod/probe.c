@@ -174,6 +174,8 @@ static void pcar_recv(void *buf, int len);
 static void rb_recv(void *buf, int len);
 static void rbc_recv(void *buf, int len);
 static void crime_recv(void *buf, int len);
+#define TX_MAGIC 0x3158544Du /* "MTX1": host -> client, red crime text id for the client's HUD (0.150) */
+static void tx_recv(void *buf, int len);
 #define WS_MAGIC 0x3153574Du /* "MWS1": host -> client, the proxy's police entry (wanted state, for the client's HUD) (0.149) */
 static void ws_recv(void *buf, int len);
 #define AR_MAGIC 0x3152414Du /* "MAR1": host -> client, a host cop arrests / fines the client (0.148) */
@@ -746,6 +748,7 @@ static void net_tick(u32 now, float *pos, float *rot, const char *sector) {
         if (magic == CX_MAGIC) { cx_recv(rbuf, n); continue; }
         if (magic == AR_MAGIC) { ar_recv(rbuf, n); continue; }
         if (magic == WS_MAGIC) { ws_recv(rbuf, n); continue; }
+        if (magic == TX_MAGIC) { tx_recv(rbuf, n); continue; }
         if (magic == DRV_MAGIC || magic == DRV2_MAGIC) { drv_recv(rbuf, n); continue; }
         if (magic == DM_MAGIC) { dm_recv(rbuf, n); continue; }
         if (magic == DEAD_MAGIC) { dead_recv(rbuf, n); continue; }
@@ -1212,6 +1215,7 @@ static void drv_track(u32 h) {
     if (k == DRVN) { for (int i = 0; i < DRVN - 1; i++) { g_drv_act[i] = g_drv_act[i + 1]; g_drv_vt[i] = g_drv_vt[i + 1]; for (int q = 0; q < 24; q++) g_drv_nm[i][q] = g_drv_nm[i + 1][q]; } k = DRVN - 1; }
     int again = g_drv_act[k] == h && g_drv_nm[k][0];
     g_drv_act[k] = h; g_drv_vt[k] = rdf(h);
+    { const char *n0 = frame_name(rdf(h + 0x68)); if (n0[0] == 'r' && n0[1] == 'b' && n0[2] == 'c' && n0[3] == 'o' && n0[4] == 'p' && n0[5] == '_') again = 0; }   /* 0.151: renamed by a new roadblock call */
     if (!again) { const char *n = frame_name(rdf(h + 0x68)); int q = 0; for (; q < 23 && n[q]; q++) g_drv_nm[k][q] = n[q]; g_drv_nm[k][q] = 0; }
 }
 /* 0.143: the name a tracked cop had when I made it (rbcop_<seq>_<i>). On deploy the game renames BOTH cops of the car
@@ -1981,6 +1985,7 @@ static u32 menu_call(u32 obj) {
 }
 static int g_wipe;        /* host: 1 = client died, run our own game over */
 static int g_dark;        /* client: dark and frozen until the restart */
+static u32 g_rb_lift_t;
 static u32 g_dark_t;
 static void wipe_send(void) {
     struct { u32 magic, seq, epoch; } w = {WIPE_MAGIC, ++g_dead_seq, g_epoch};
@@ -2059,6 +2064,7 @@ static void client_lift_dark(void) {
     fade_set(0, 0);
     lock_controls(me, 0);
     put("WIPE: client back after the restart\r\n");
+    g_rb_lift_t = GetTickCount();   /* 0.154: replay the host's last roadblock call 2 s later (rb_replay_tick) */
 }
 static void wipe_recv(void *buf, int len) {
     (void)buf; (void)len;
@@ -2279,6 +2285,7 @@ __attribute__((naked)) static void fa_stub(void) {
 static u8 g_rb_tramp[16];
 static u32 g_rb_seq, g_rb_allow;
 typedef struct { u32 magic, epoch, seq, a1, a2, a3; } pkt_rb;
+static pkt_rb g_rb_last; static u32 g_rb_applied_m;
 static void THISCALL rb_wrap(u32 self, u32 a1, u32 a2, u32 a3) {
     if (g_role == 1 && !g_rb_allow) { put("RB: my own roadblock call refused (args "); putn(a1); put(" "); putn(a2); put(" "); putn(a3); put(")\r\n"); return; }
     u32 seq = ++g_rb_seq;
@@ -2289,6 +2296,17 @@ static void THISCALL rb_wrap(u32 self, u32 a1, u32 a2, u32 a3) {
     g_rb_collect = 1; g_rb_nh = 0;
     ((void(THISCALL *)(u32, u32, u32, u32))(void *)g_rb_tramp)(self, a1, a2, a3);
     g_rb_collect = 0;
+    /* 0.151: after a host Retry the pool keeps some of its humans (0.150 log: RB #2..#4 built 2, 3, 6 new humans on the
+       host, 36 on the client), so build order no longer matches. The pool itself is the vector at pm+0x70..0x74
+       (8-byte entries, human first; up to 36). Name by pool index instead, the same on both sides. */
+    {
+        u32 b = rdf(self + 0x70), e = rdf(self + 0x74), n = 0;
+        if (b && e > b && (e - b) / 8 <= 64) {
+            for (u32 a = b; a < e; a += 8) { u32 h = rdf(a); if (okp(h, 0x700) && rdf(h + 0x10) == 27) g_rb_hum[n++] = h; }
+            put("RB: pool has "); putn((e - b) / 8); put(" entries, "); putn(n); put(" humans (built now "); putn(g_rb_nh); put(")\r\n");
+            if (n) g_rb_nh = n;
+        } else put("RB: pool vector not readable, naming by build order\r\n");
+    }
     put("RB: roadblock #"); putn(seq); put(" args "); putn(a1); put(" "); putn(a2); put(" "); putn(a3); put(" -> "); putn(g_rb_nh); put(" cops:");
     for (u32 i = 0; i < g_rb_nh; i++) {
         u32 h = g_rb_hum[i], f = okp(h, 0x700) ? rdf(h + 0x68) : 0;
@@ -2314,6 +2332,29 @@ static void rb_recv(void *buf, int len) {
     g_rb_allow = 1;
     rb_wrap(m + 0x2DA0, pk->a1, pk->a2, pk->a3);
     g_rb_allow = 0;
+    g_rb_last = *pk; g_rb_applied_m = m;
+}
+/* 0.153: 0.152 log: the host's RB #2 (after its Retry) reached the client while it was still in the old mission (pool
+   kept, "built now 0"); then the client restarted into a new mission with an empty pool and no roadblock call, so it had
+   no cops at all (npc cache 7 humans). Client: replay the host's last roadblock call once per mission, 2 s after the
+   mission changed and the client is no longer dark. */
+static void rb_replay_tick(u32 now) {
+    static u32 lm, tm;
+    if (g_role != 1 || !g_rb_last.seq || g_dark) return;
+    u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m) return;
+    if (m != lm) { lm = m; tm = now; }
+    /* 0.154: 0.153 log: the client's Retry keeps the same mission object (no pointer change, no replay), but its pool
+       humans are not usable after its restart (npc cache 7). Also replay 2 s after the client comes back from dark. */
+    int lifted = g_rb_lift_t && now - g_rb_lift_t >= 2000;
+    if (g_rb_last.epoch != g_host_epoch) return;
+    if (!lifted && (m == g_rb_applied_m || now - tm < 2000)) return;
+    g_rb_lift_t = 0;
+    put(lifted ? "RB: I am back from dark after the host's roadblock #" : "RB: my mission changed after the host's roadblock #"); putn(g_rb_last.seq); put(" -> replaying it\r\n");
+    g_rb_seq = g_rb_last.seq - 1;
+    g_rb_allow = 1;
+    rb_wrap(m + 0x2DA0, g_rb_last.a1, g_rb_last.a2, g_rb_last.a3);
+    g_rb_allow = 0;
+    g_rb_applied_m = m;
 }
 static void install_rb_hook(void) {
     u8 *q = (u8 *)0x0049B860u;
@@ -3470,6 +3511,7 @@ static int rbc_mapped(u32 car) { for (int i = 0; i < 24; i++) if (g_rbm_h[i] && 
 static void rbc_recv(void *buf, int len) {
     pkt_rbc *pk = (pkt_rbc *)buf;
     if (g_role != 1 || len != (int)sizeof(pkt_rbc) || pk->epoch != g_host_epoch) return;
+    { static u32 lm, le; u32 g0 = rdf(0x0063788Cu), m0 = g0 ? rdf(g0 + 0x24) : 0; if (m0 != lm || pk->epoch != le) { lm = m0; le = pk->epoch; for (int i = 0; i < 24; i++) g_rbm_h[i] = 0; } }   /* 0.152 */
     u32 b = rdf(0x0063D2BCu), e = rdf(0x0063D2C0u);
     if (!b || e < b || (e - b) / 4 > 4096) return;
     int mi = -1; for (int i = 0; i < 24; i++) if (g_rbm_h[i] == pk->hash) { mi = i; break; }
@@ -3605,6 +3647,42 @@ static void ar_recv(void *buf, int len) {
     }
     /* 0.149: no 0x53CBE0 here: its countdown opens the game-over menu (Retry) on the client. After the anim: as arrested() */
     if (pk->kind == 0) g_ar_go_t = GetTickCount() + 7000;
+}
+/* 0.150: the red crime text on the left: in the cop dispatch 0x49F980 the game shows text 0x866 + entry+0x64 (reason;
+   0x89A in one case) at 0x49FF0E and 0x898 at 0x49FFD9 via 0x5F9DE0(0x6BF980, id, 0xFFFF0000), only when the entry's
+   actor is the player. Host: for the proxy the id goes to the client ("MTX1"), which shows it the same way. */
+typedef struct { u32 magic, epoch, id; } pkt_tx;
+void __attribute__((cdecl)) tx_host(u32 id) {
+    if (g_sock == 0xFFFFFFFFu) return;
+    pkt_tx pk = { TX_MAGIC, g_epoch, id };
+    sendto(g_sock, (const char *)&pk, sizeof(pk), 0, &g_peer, sizeof(g_peer));
+    put("HUD: crime text "); putx(id); put(" for the client -> sent\r\n");
+}
+void __attribute__((cdecl)) tx_host_a(u32 flag, u32 reason) { tx_host(flag & 0xFF ? 0x89Au : 0x866u + reason); }
+__attribute__((naked)) static void tx_stub_a(void) {   /* 0x49FEFF: cmp edx,[esi+0xE4]; jne 0x49FF33 */
+    __asm__ volatile("cmpl 0xE4(%esi), %edx\n\t" "jne 1f\n\t" "pushl $0x0049FF07\n\t" "ret\n\t"
+        "1:\n\t" "testl %edx, %edx\n\t" "je 2f\n\t" "cmpl _g_cxw_proxy, %edx\n\t" "jne 2f\n\t"
+        "pushal\n\t" "movzbl 0xA8(%esp), %eax\n\t" "pushl %ecx\n\t" "pushl %eax\n\t" "call _tx_host_a\n\t" "addl $8, %esp\n\t" "popal\n\t"
+        "2:\n\t" "pushl $0x0049FF33\n\t" "ret\n\t");
+}
+__attribute__((naked)) static void tx_stub_b(void) {   /* 0x49FFD1: cmp eax,[edx+0xE4]; jne 0x4A0027 */
+    __asm__ volatile("cmpl 0xE4(%edx), %eax\n\t" "jne 1f\n\t" "pushl $0x0049FFD9\n\t" "ret\n\t"
+        "1:\n\t" "testl %eax, %eax\n\t" "je 2f\n\t" "cmpl _g_cxw_proxy, %eax\n\t" "jne 2f\n\t"
+        "pushal\n\t" "pushl $0x898\n\t" "call _tx_host\n\t" "addl $4, %esp\n\t" "popal\n\t"
+        "2:\n\t" "pushl $0x004A0027\n\t" "ret\n\t");
+}
+static void install_tx_hooks(void) {
+    static const u8 pa[8] = { 0x3B, 0x96, 0xE4, 0x00, 0x00, 0x00, 0x75, 0x2C }, pb[8] = { 0x3B, 0x82, 0xE4, 0x00, 0x00, 0x00, 0x75, 0x4E };
+    if (g_role != 0) return;
+    int oa = 1, ob = 1; for (int k = 0; k < 8; k++) { if (((u8 *)0x0049FEFFu)[k] != pa[k]) oa = 0; if (((u8 *)0x0049FFD1u)[k] != pb[k]) ob = 0; }
+    if (oa && ob) { detour(0x0049FEFFu, 8, (void *)tx_stub_a); detour(0x0049FFD1u, 8, (void *)tx_stub_b); put("HUD: crime text hooks installed\r\n"); }
+    else put("HUD: crime text hooks NOT installed (bytes)\r\n");
+}
+static void tx_recv(void *buf, int len) {
+    pkt_tx *pk = (pkt_tx *)buf;
+    if (g_role != 1 || len != (int)sizeof(pkt_tx) || pk->epoch != g_host_epoch || pk->id < 0x800 || pk->id > 0x900 || g_dark) return;
+    ((void(THISCALL *)(u32, u32, u32))0x005F9DE0u)(0x006BF980u, pk->id, 0xFFFF0000u);
+    put("HUD: crime text "); putx(pk->id); put(" from the host shown\r\n");
 }
 typedef struct { u32 magic, epoch; u16 f8, fa; u32 fc, f28; u16 f3c, f3e; u8 f50, f51, pad[2]; } pkt_crime;
 static u32 pol_entry(u32 actor) {
@@ -4012,8 +4090,31 @@ static void rbcop_hide_tick(u32 now) {
         if (!fresh && (rdf(f + 0xAC) & 1)) { ((void(WINAPI *)(u32, u32))vfn(f, 0x24))(f, 0); static u32 nl; if (nl++ < 20) { put("RB: hid my own "); put(n); put("\r\n"); } }
     }
 }
+/* 0.152: 0.151 log, client mission 2 (after a Retry): its npc cache held 7 humans instead of 43: the tracked list was
+   dropped on the mission change (npc_list clears it when mission != g_drv_mis), so none of its rbcop_ were streamed to
+   and the host's cops / car vanished. Re-track the police pool's rbcop_ humans every second (both sides). */
+static void pool_retrack(u32 now) {
+    static u32 last, lm, logged;
+    if (now - last < 1000) return;
+    last = now;
+    u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m) return;
+    if (m != lm) { lm = m; logged = 0; }
+    u32 pm = m + 0x2DA0, b = rdf(pm + 0x70), e = rdf(pm + 0x74), added = 0;
+    if (!b || e <= b || (e - b) / 8 > 64) return;
+    for (u32 a = b; a < e; a += 8) {
+        u32 h = rdf(a); if (!okp(h, 0x700) || rdf(h + 0x10) != 27 || !okp(rdf(h + 0x68), 0x130)) continue;
+        const char *n = frame_name(rdf(h + 0x68));
+        if (!(n[0] == 'r' && n[1] == 'b' && n[2] == 'c' && n[3] == 'o' && n[4] == 'p' && n[5] == '_')) continue;
+        int k = 0; for (; k < DRVN && g_drv_act[k] != h; k++) ;
+        if (k < DRVN && rdf(h) == g_drv_vt[k]) continue;
+        drv_track(h); added++;
+    }
+    if (added && logged++ < 5) { put("RB: re-tracked "); putn(added); put(" pool cops\r\n"); g_nc_built = 0; }
+}
 static void drv_tick(u32 now) {
     rbcop_hide_tick(now);
+    pool_retrack(now);
+    rb_replay_tick(now);
     if (!g_drv_pend_h || now - g_drv_pend_t < 150) return;
     u32 h = g_drv_pend_h; g_drv_pend_h = 0;
     u32 f = okp(h, 0x700) ? rdf(h + 0x68) : 0;
@@ -5537,7 +5638,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    put("coop_probe 0.149 pid="); putn(GetCurrentProcessId());
+    put("coop_probe 0.154 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);
@@ -5618,6 +5719,7 @@ static void start(HANDLE self) {
     install_cx_hooks();
     install_cxw_hook();
     install_ar_hooks();
+    install_tx_hooks();
     if (g_role == 1) {   /* 0.126: the police manager's chase-car maker 0x4B8940 (ret 0x10; fills the caller's list, empty if
                             it returns at once) off on the client: with the mirrored traffic it converted the same police car
                             again and again (0.125: "Police auto0..9" in 2 s, ~30 cops out of one car) */
