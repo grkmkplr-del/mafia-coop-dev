@@ -174,6 +174,8 @@ static void pcar_recv(void *buf, int len);
 static void rb_recv(void *buf, int len);
 static void rbc_recv(void *buf, int len);
 static void crime_recv(void *buf, int len);
+#define CX_MAGIC 0x3158434Du /* "MCX1": client -> host, one of its police reporter calls about its player (0.145) */
+static void cx_recv(void *buf, int len);
 #define CRIME_MAGIC 0x3152434Du /* "MCR1": client -> host, its police state (crime level) for the proxy */
 #define RBC_MAGIC 0x3143524Du /* "MRC1": host -> client, a roadblock car (road_bl_C_*) shown / placed */
 #define RB_MAGIC 0x3142524Du /* "MRB1": host -> client, the police manager built a roadblock: same call here */
@@ -737,6 +739,7 @@ static void net_tick(u32 now, float *pos, float *rot, const char *sector) {
         if (magic == RB_MAGIC) { rb_recv(rbuf, n); continue; }
         if (magic == RBC_MAGIC) { rbc_recv(rbuf, n); continue; }
         if (magic == CRIME_MAGIC) { crime_recv(rbuf, n); continue; }
+        if (magic == CX_MAGIC) { cx_recv(rbuf, n); continue; }
         if (magic == DRV_MAGIC || magic == DRV2_MAGIC) { drv_recv(rbuf, n); continue; }
         if (magic == DM_MAGIC) { dm_recv(rbuf, n); continue; }
         if (magic == DEAD_MAGIC) { dead_recv(rbuf, n); continue; }
@@ -3535,6 +3538,18 @@ static void pol_dump(u32 now) {
    +0x3C = level, the cops chasing it in the +0x70 vector. Host: the client's Tommy (proxy) is registered the same way.
    Client: its own police still notices its crimes: its player's entry (+0x8, +0xA, +0xC, +0x28, +0x3C, +0x3E, +0x50,
    +0x51; no pointers / positions) goes to the host ("MCR1"), written into the proxy's entry. */
+/* 0.147: the police see a drawn weapon in their own update (0x49AACA: actor+0x4A0 in 5..15 -> entry flag 1, level 2);
+   the proxy holds no weapon on the host. The client sends the weapon in its hand; for the proxy that value is used. */
+volatile u32 g_cxw_proxy, g_cxw_t; volatile u16 g_cxw_wpn;
+__attribute__((naked)) static void cxw_stub(void) {
+    __asm__ volatile("movw 0x20(%ecx), %ax\n\t" "pushl %ecx\n\t" "subl $0x480, %ecx\n\t" "cmpl _g_cxw_proxy, %ecx\n\t" "popl %ecx\n\t"
+        "jne 1f\n\t" "cmpw $0, _g_cxw_wpn\n\t" "je 1f\n\t" "movw _g_cxw_wpn, %ax\n\t" "1:\n\t" "cmpl $5, %eax\n\t" "pushl $0x0049AAD1\n\t" "ret\n\t");
+}
+static void install_cxw_hook(void) {
+    static const u8 pr[7] = { 0x66, 0x8B, 0x41, 0x20, 0x83, 0xF8, 0x05 };
+    const u8 *q = (const u8 *)0x0049AACAu; int ok = 1; for (int k = 0; k < 7; k++) if (q[k] != pr[k]) ok = 0;
+    put("CX: weapon check 0x49aaca"); put(ok && detour(0x0049AACAu, 7, (void *)cxw_stub) ? " hooked\r\n" : " NOT hooked (bytes)\r\n");
+}
 typedef struct { u32 magic, epoch; u16 f8, fa; u32 fc, f28; u16 f3c, f3e; u8 f50, f51, pad[2]; } pkt_crime;
 static u32 pol_entry(u32 actor) {
     u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m || !actor) return 0;
@@ -3548,6 +3563,7 @@ static void crime_tick(u32 now) {
     if (g_sock == 0xFFFFFFFFu || now - last < 250) return;
     last = now;
     u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m) return;
+    if (g_role == 0 && g_cxw_wpn && now - g_cxw_t > 2500) g_cxw_wpn = 0;
     if (g_role == 0) {   /* register the proxy as a watched actor once the police run */
         if (g_proxy && *(u8 *)(m + 0x2DA0) && !pol_entry(g_proxy) && regd_for != g_proxy) {
             regd_for = g_proxy;
@@ -3559,8 +3575,8 @@ static void crime_tick(u32 now) {
     u32 me = rdf(m + 0xE4), en = pol_entry(me); if (!en) return;
     pkt_crime pk; pk.magic = CRIME_MAGIC; pk.epoch = g_host_epoch;
     pk.f8 = *(u16 *)(en + 0x8); pk.fa = *(u16 *)(en + 0xA); pk.fc = rdf(en + 0xC); pk.f28 = rdf(en + 0x28);
-    pk.f3c = *(u16 *)(en + 0x3C); pk.f3e = *(u16 *)(en + 0x3E); pk.f50 = *(u8 *)(en + 0x50); pk.f51 = *(u8 *)(en + 0x51); pk.pad[0] = pk.pad[1] = 0;
-    u32 sig = pk.f8 * 7 + pk.fa * 13 + pk.f28 * 17 + pk.f3c * 19 + pk.f3e * 23 + pk.f50 * 29 + pk.f51 * 31;
+    pk.f3c = *(u16 *)(en + 0x3C); pk.f3e = *(u16 *)(en + 0x3E); pk.f50 = *(u8 *)(en + 0x50); pk.f51 = *(u8 *)(en + 0x51); { u16 w = okp(me, 0x4A4) ? *(u16 *)(me + 0x4A0) : 0; pk.pad[0] = (u8)w; pk.pad[1] = (u8)(w >> 8); }
+    u32 sig = pk.f8 * 7 + pk.fa * 13 + pk.f28 * 17 + pk.f3c * 19 + pk.f3e * 23 + pk.f50 * 29 + pk.f51 * 31 + (pk.pad[0] | pk.pad[1] << 8) * 37;
     if (sig == lastsig && now - lastsend < 1000) return;
     if (sig != lastsig) { put("CRIME: my police state f8="); putx(pk.f8); put(" fa="); putx(pk.fa); put(" f28="); putx(pk.f28); put(" level="); putn(pk.f3c); put(" f3e="); putn(pk.f3e); put(" f50="); putn(pk.f50); put(" f51="); putn(pk.f51); put("\r\n"); }
     lastsig = sig; lastsend = now;
@@ -3570,6 +3586,9 @@ static void crime_recv(void *buf, int len) {
     pkt_crime *pk = (pkt_crime *)buf;
     if (g_role != 0 || len != (int)sizeof(pkt_crime) || pk->epoch != g_epoch || !g_proxy) return;
     u32 en = pol_entry(g_proxy); if (!en) return;
+    { u16 w = (u16)(pk->pad[0] | pk->pad[1] << 8); g_cxw_proxy = g_proxy; g_cxw_t = GetTickCount();
+      if (w != g_cxw_wpn) { put("CRIME: client's weapon in hand "); putn(w); put(w >= 5 && w <= 15 ? " (police see a weapon)\r\n" : "\r\n"); }
+      g_cxw_wpn = w; }
     static u32 lastsig;
     u32 sig = pk->f8 * 7 + pk->fa * 13 + pk->f28 * 17 + pk->f3c * 19 + pk->f3e * 23 + pk->f50 * 29 + pk->f51 * 31;
     /* 0.139: 0.138 copied every field each second: my own police update clears the crime flags again at once and the
@@ -3578,12 +3597,90 @@ static void crime_recv(void *buf, int len) {
        police then own the entry (cops, chase, escape). */
     if (sig != lastsig) {
         lastsig = sig;
-        if (pk->f8 & 0x0201) {
-            *(u16 *)(en + 0x8) |= pk->f8;
-            if (*(u16 *)(en + 0x3C) < 2) *(u16 *)(en + 0x3C) = 2;
-            put("CRIME: the client committed a crime (f8="); putx(pk->f8); put(") -> proxy entry flag set, level "); putn(*(u16 *)(en + 0x3C)); put("\r\n");
-        }
+        /* 0.145: no writes here any more (the reporter calls are replayed, cx_*); log only */
+        put("CRIME: client police state f8="); putx(pk->f8); put(" level "); putn(pk->f3c); put(" f3e "); putn(pk->f3e); put(" | proxy entry f8="); putx(*(u16 *)(en + 0x8)); put(" level "); putn(*(u16 *)(en + 0x3C)); put(" f3e "); putn(*(u16 *)(en + 0x3E)); put("\r\n");
     }
+}
+
+/* 0.145: the police learn of a crime from "reporter" calls made by the criminal's own actions (thiscall on the police
+   manager mission+0x2DA0, first arg the actor): 0x49D030 (hit someone: f3e>=2, flag 0x200, timer +0x20), 0x49CB20
+   (f3e>=3, flag 0x2, timer +0x10), 0x49D1A0 (f3e>=1, flag 0x1000, timer +0x24), 0x49D220 (+0x68 counter), 0x49D0B0
+   (actor, b, b: flag 0x800, timer +0xC). On the client they run for its own Tommy and only its police (which has no
+   cops of its own) hear them. Client: each such call about my player goes to the host ("MCX1"); host: the same call
+   with the proxy, so the host's police and cops handle the client's crimes like the host's own. */
+typedef struct { u32 magic, epoch, id, a2, a3; } pkt_cx;
+static const u32 g_cx_fn[5] = { 0x0049D030u, 0x0049CB20u, 0x0049D1A0u, 0x0049D220u, 0x0049D0B0u };
+static u32 g_cx_rx[5], g_cx_tx[5];
+void __attribute__((cdecl)) cx_log(u32 id, u32 self, u32 a1, u32 a2, u32 a3) {
+    if (g_role != 1 || g_sock == 0xFFFFFFFFu || id > 4) return;
+    u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0;
+    if (!m || self != m + 0x2DA0 || !a1 || a1 != rdf(m + 0xE4)) return;
+    pkt_cx pk = { CX_MAGIC, g_host_epoch, id, id == 4 ? (a2 & 0xFF) : 0, id == 4 ? (a3 & 0xFF) : 0 };
+    sendto(g_sock, (const char *)&pk, sizeof(pk), 0, &g_peer, sizeof(g_peer));
+    if (g_cx_tx[id]++ < 20) { put("CX: my police heard about me: "); putx(g_cx_fn[id]); if (id == 4) { put(" "); putn(pk.a2); put(" "); putn(pk.a3); } put(" -> host\r\n"); }
+}
+#define CX_STUB_HEAD(ID) "pushl %eax\n\t" "pushl %ecx\n\t" "pushl %edx\n\t" "pushl 24(%esp)\n\t" "pushl 24(%esp)\n\t" "pushl 24(%esp)\n\t" \
+    "pushl %ecx\n\t" "pushl $" #ID "\n\t" "call _cx_log\n\t" "addl $20, %esp\n\t" "popl %edx\n\t" "popl %ecx\n\t" "popl %eax\n\t"
+__attribute__((naked)) static void cx_stub0(void) { __asm__ volatile(CX_STUB_HEAD(0) "pushl %ebx\n\t" "pushl %esi\n\t" "pushl %edi\n\t" "movl 0x10(%esp), %edi\n\t" "pushl $0x0049D037\n\t" "ret\n\t"); }
+__attribute__((naked)) static void cx_stub1(void) { __asm__ volatile(CX_STUB_HEAD(1) "pushl %ebx\n\t" "pushl %esi\n\t" "pushl %edi\n\t" "movl 0x10(%esp), %edi\n\t" "pushl $0x0049CB27\n\t" "ret\n\t"); }
+__attribute__((naked)) static void cx_stub2(void) { __asm__ volatile(CX_STUB_HEAD(2) "pushl %ebp\n\t" "movl 8(%esp), %ebp\n\t" "pushl $0x0049D1A5\n\t" "ret\n\t"); }
+__attribute__((naked)) static void cx_stub3(void) { __asm__ volatile(CX_STUB_HEAD(3) "pushl %esi\n\t" "movl 8(%esp), %esi\n\t" "pushl $0x0049D225\n\t" "ret\n\t"); }
+__attribute__((naked)) static void cx_stub4(void) { __asm__ volatile(CX_STUB_HEAD(4) "pushl %ebx\n\t" "pushl %esi\n\t" "pushl %edi\n\t" "movl 0x10(%esp), %edi\n\t" "pushl $0x0049D0B7\n\t" "ret\n\t"); }
+static void install_cx_hooks(void) {
+    static const u8 p7[7] = { 0x53, 0x56, 0x57, 0x8B, 0x7C, 0x24, 0x10 }, p2[5] = { 0x55, 0x8B, 0x6C, 0x24, 0x08 }, p3[5] = { 0x56, 0x8B, 0x74, 0x24, 0x08 };
+    void *st[5] = { (void *)cx_stub0, (void *)cx_stub1, (void *)cx_stub2, (void *)cx_stub3, (void *)cx_stub4 };
+    const u8 *pr[5] = { p7, p7, p2, p3, p7 }; u32 ln[5] = { 7, 7, 5, 5, 7 };
+    for (int i = 0; i < 5; i++) {
+        const u8 *q = (const u8 *)g_cx_fn[i]; int ok = 1;
+        for (u32 k = 0; k < ln[i]; k++) if (q[k] != pr[i][k]) ok = 0;
+        put("CX: reporter "); putx(g_cx_fn[i]); put(ok && detour(g_cx_fn[i], ln[i], st[i]) ? " hooked\r\n" : " NOT hooked (bytes)\r\n");
+    }
+}
+/* 0.146 (log only): why do the host's police not react to a replayed client crime? The game only sends cops that can
+   see the criminal (0x49F980): foot cops (ped list 0x63D768, kind 1/3) and police cars (list 0x63D848) inside 25/45/65 m
+   (level 1/2/3), with a free line of sight, and for a car the criminal must be in FRONT of it (level < 3). Log what
+   was around the proxy when the crime was replayed. */
+static void pol_diag(u32 en) {
+    static u32 nd; if (nd++ >= 40 || !g_proxy) return;
+    u32 pf = rdf(g_proxy + 0x68); if (!okp(pf, 0x130)) return;
+    float *pp = (float *)(pf + 0x40);
+    u32 cv = rdf(en + 0x74), cn = cv ? (rdf(en + 0x78) - cv) / 4 : 0;
+    put("POLDIAG proxy at "); putf(pp[0]); put(" "); putf(pp[2]); put(" level "); putn(*(u16 *)(en + 0x3C)); put(" f3e "); putn(*(u16 *)(en + 0x3E));
+    put(" seen(f50) "); putn(*(u8 *)(en + 0x50)); put(" f51 "); putn(*(u8 *)(en + 0x51)); put(" chasing "); putn(cn); put(" pedmgr_on "); putn(*(u8 *)0x0063D730u); put("\r\n");
+    u32 b = rdf(0x0063D848u), e = rdf(0x0063D84Cu); int shown = 0;
+    if (b && e >= b && (e - b) / 4 < 512) for (u32 a = b; a < e && shown < 6; a += 4) {
+        u32 pc = rdf(a); if (!okp(pc, 0x160)) continue;
+        u32 car = rdf(pc + 0xC); if (!okp(car, 0xCC0)) continue;
+        float *cp = (float *)(car + 0x24), dx = pp[0] - cp[0], dz = pp[2] - cp[2], d2 = dx * dx + dz * dz;
+        if (d2 > 100.0f * 100.0f) continue;
+        float dot = dx * *(float *)(car + 0xCAC) + dz * *(float *)(car + 0xCB4);
+        float d = 0; { float x = d2; if (x > 0) { d = x; for (int k = 0; k < 12; k++) d = 0.5f * (d + x / d); } }
+        put("POLDIAG  police car at "); putf(cp[0]); put(" "); putf(cp[2]); put(" dist "); putf(d); put(dot >= 0 ? " proxy IN FRONT" : " proxy BEHIND");
+        put(" on="); putn(*(u8 *)pc); put(" f150="); putn(*(u8 *)(pc + 0x150)); put(" frame="); putn(rdf(pc + 4) != 0); put("\r\n"); shown++;
+    }
+    if (!shown) put("POLDIAG  no police car within 100 m\r\n");
+    b = rdf(0x0063D768u); e = rdf(0x0063D76Cu); shown = 0;
+    if (b && e >= b && (e - b) / 4 < 512) for (u32 a = b; a < e && shown < 6; a += 4) {
+        u32 q = rdf(a); if (!okp(q, 0x1B0)) continue;
+        u8 kind = *(u8 *)(q + 0x15A); if (!*(u8 *)(q + 0xC) || *(u8 *)q || (kind != 1 && kind != 3)) continue;
+        u32 f = rdf(q + 0x40); if (!okp(f, 0x130)) continue;
+        float *cp = (float *)(f + 0x40), dx = pp[0] - cp[0], dz = pp[2] - cp[2], d2 = dx * dx + dz * dz;
+        if (d2 > 100.0f * 100.0f) continue;
+        float d = 0; { float x = d2; if (x > 0) { d = x; for (int k = 0; k < 12; k++) d = 0.5f * (d + x / d); } }
+        put("POLDIAG  foot cop (ped) at "); putf(cp[0]); put(" "); putf(cp[2]); put(" dist "); putf(d); put(" busy="); putn(*(u8 *)(q + 0x1A5)); put("\r\n"); shown++;
+    }
+    if (!shown) put("POLDIAG  no foot cop within 100 m\r\n");
+}
+static void cx_recv(void *buf, int len) {
+    pkt_cx *pk = (pkt_cx *)buf;
+    if (g_role != 0 || len != (int)sizeof(pkt_cx) || pk->epoch != g_epoch || pk->id > 4 || !g_proxy) return;
+    u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m || !*(u8 *)(m + 0x2DA0)) return;
+    u32 en = pol_entry(g_proxy); if (!en) return;
+    u32 pm = m + 0x2DA0;
+    if (pk->id == 4) ((void(THISCALL *)(u32, u32, u32, u32))g_cx_fn[4])(pm, g_proxy, pk->a2 & 0xFF, pk->a3 & 0xFF);
+    else ((void(THISCALL *)(u32, u32))g_cx_fn[pk->id])(pm, g_proxy);
+    if (g_cx_rx[pk->id]++ < 30) { put("CX: client's crime "); putx(g_cx_fn[pk->id]); put(" replayed for the proxy: entry f8="); putx(*(u16 *)(en + 0x8)); put(" level "); putn(*(u16 *)(en + 0x3C)); put(" f3e "); putn(*(u16 *)(en + 0x3E)); put("\r\n"); }
+    pol_diag(en);
 }
 static void trf_send(u32 m, u32 now) {
     rbc_send(now);
@@ -5345,7 +5442,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    put("coop_probe 0.144 pid="); putn(GetCurrentProcessId());
+    put("coop_probe 0.147 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);
@@ -5423,6 +5520,8 @@ static void start(HANDLE self) {
     if (g_role == 0) install_player_hooks();
     install_menu_hook();   /* 0.125: the host too (logging; g_block_menu is never set there) */
     install_aa_hook();
+    install_cx_hooks();
+    install_cxw_hook();
     if (g_role == 1) {   /* 0.126: the police manager's chase-car maker 0x4B8940 (ret 0x10; fills the caller's list, empty if
                             it returns at once) off on the client: with the mirrored traffic it converted the same police car
                             again and again (0.125: "Police auto0..9" in 2 s, ~30 cops out of one car) */

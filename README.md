@@ -1,2 +1,74 @@
-# mafia-coop-dev
-dev-vers
+# Mafia: The City of Lost Heaven: Co-op
+
+> 🔒 **Private development repository.** This code is not published yet. See [License](#license).
+
+A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays the story as Tommy and runs every mission script. The second player joins the same mission and sees the same world, the same NPCs, cars and police, and can fight, drive and ride along.
+
+**Status:** 🚧 Work in progress, current build **probe 0.147**. Full development history in [CHANGELOG.md](CHANGELOG.md), detailed research log in [NOTES.md](games/mafia-the-city-of-lost-heaven/NOTES.md).
+
+---
+
+## What the mod does
+
+- **Two players, one mission.** The host runs the mission scripts; on the client they are gated off and the host's effects (objectives, cutscenes, world state) are replayed.
+- **Players see each other.** Position, rotation and full skeleton animation of the other player (puppet), with the weapon model in hand.
+- **Mission NPCs** are owned by the host and streamed to the client: movement, animation, health, death.
+- **Combat.** Hits from the client reach the host's enemies and the other way round. Enemies react to both players. Shared game over and **Retry** on both sides.
+- **World items.** Ground weapons and pickups are shared: what one player takes is gone for the other. Doors are synced.
+- **Cars.** Full car state (position, physics, damage, locks, picklock) synced. Either player can drive, the other can **ride as passenger**. Garage cars included.
+- **Traffic.** Host traffic and car paint are mirrored on the client. Stealing a traffic car and pulling the driver out work on both sides.
+- **Pedestrians.** Street pedestrians mirrored with the same skins, states (walking, crouching, lying) and deaths. Client hits on pedestrians reach the host.
+- **Police.** Arrest with shared Retry, police pool and roadblock cops mirrored, client crimes reported to the host's police (in progress).
+- **Mission / story co-op** as a whole: ~20%.
+
+## Limitations (current build)
+
+- **Same PC only.** The two game copies talk over UDP on `127.0.0.1` (ports 27801/27802). Internet play is not built yet.
+- Target build only: Steam *Mafia* (app 40990), `Game.exe` SHA-256 `303eb95ee2de3433511ce0cb518921dcb96b62b0f64ebfcc436723ff5083f298`. The mod checks the exact bytes at its hook sites and stays off on any other build.
+- People can walk through mirrored traffic cars on the client.
+- Hurt animations of pedestrians shot by the client do not play on the host (deaths do).
+- Police reaction to client crimes is still being worked on.
+
+## Testing setup
+
+1. Use a **separate test copy** of the game, never the Steam install.
+2. Install Ultimate ASI Loader in the test copy and put `coop_probe.asi` and `coop.ini` into `<game>\scripts\`.
+3. Place the test copy at `test-install\Mafia\Mafia` next to `run_two.bat` and run `run_two.bat`: it starts two copies side by side, 5 s apart. The first one is the host.
+4. Logs: `<game>\scripts\coop_probe.log`.
+
+### coop.ini
+
+Section `[coop]`. Main keys: `windowed`, `width`, `height` (per-copy window, never written to the registry), `port` (default 27801), `role` (-1 = auto), `position_ms`, `log_commands`. Feature switches (1 = on): `puppet`, `npc`, `items`, `traffic`, `peds`, `passenger`, `replay`, `gate`. See `probe.c`, search for `cfg(`.
+
+## Building from source
+
+No Windows SDK needed: clang/lld 18.
+
+```sh
+cd mod
+./build.sh
+```
+
+`build.sh` makes import libraries from the `.def` files with `llvm-dlltool`, compiles `probe.c` for `i686-pc-windows-msvc` (freestanding, no CRT) and links `coop_probe.asi` with `lld-link`.
+
+## Project structure
+
+```
+mod/            source: probe.c (the whole mod), effects.h, .def import lists, build.sh, coop.ini
+backup/         known-good builds (.asi) and source snapshots (.c) of earlier versions
+games/mafia-the-city-of-lost-heaven/
+                NOTES.md (research and test log), PLAN.md, script command census (.tsv, .md)
+run_two.bat     starts two test copies side by side
+```
+
+## Third-party code
+
+None. The mod is written from scratch against the game's own functions, found with Ghidra. Public research notes from coop-anything PR #172 were used as a map; no code was copied.
+
+## License
+
+© 2026 grkmkplr-del. **All rights reserved.**
+
+This repository is private. Until the author publishes it, no part of it may be copied, used, redistributed or released under another name. The planned license at public release is MIT.
+
+*Not affiliated with 2K Games, Illusion Softworks or Hangar 13. Mafia is a trademark of its respective owners. No game files are included.*
