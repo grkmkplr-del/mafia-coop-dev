@@ -4,7 +4,7 @@
 
 A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays the story as Tommy and runs every mission script. The second player joins the same mission and sees the same world, the same NPCs, cars and police, and can fight, drive and ride along.
 
-**Status:** 🚧 Work in progress, current build **probe 0.200**. Full development history in [CHANGELOG.md](CHANGELOG.md), detailed research log in [NOTES.md](games/mafia-the-city-of-lost-heaven/NOTES.md).
+**Status:** 🚧 Work in progress, current build **probe 0.218**. Full development history in [CHANGELOG.md](CHANGELOG.md), detailed research log in [NOTES.md](games/mafia-the-city-of-lost-heaven/NOTES.md).
 
 ---
 
@@ -20,6 +20,10 @@ A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays th
 - **Weapon sharing.** Players can throw weapons to each other and pick them up; weapons can be shared between players.
 - **Cars.** Full car state (position, physics, damage, locks, picklock) synced. Either player can drive, the other can **ride as passenger**. Garage cars included.
 - **Own mission car.** When a mission seats the player in a car, the client gets its own copy beside the host's and drives it. AI chase cars are streamed from the host.
+- **Dialogues.** NPC subtitles replayed on the client; during conversations the client stands beside the host with its controls locked.
+- **ESC does not pause** the world (needed for co-op).
+- **Co-op HUD** (being tested): name and health over the other player's head, other player on the TAB map.
+- **Co-op saves** in `savecoop\` (being tested), separate from single-player saves.
 - **Scene changes together.** The host waits at an exit until both players are there; the car you drove or rode in comes along through the load.
 - **Traffic.** Host traffic and car paint are mirrored on the client. Stealing a traffic car and pulling the driver out work on both sides.
 - **Pedestrians.** Street pedestrians mirrored with the same skins, states (walking, crouching, lying) and deaths. Client hits on pedestrians reach the host.

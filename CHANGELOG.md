@@ -6,6 +6,23 @@ Dates come from NOTES.md where it gives them, otherwise from the file dates of t
 
 ---
 
+## 0.214 – 0.218: co-op HUD, co-op saves, mid-mission cutscene wait (2026-11-14)
+- **0.214** Co-op HUD hook after the game HUD (0x5BD8E8 -> hud_draw): lobby name over the other player's head (camera projection, font 3); health number in pkt_cs.pad3; friend-box calibration; TAB map arrow + name (map uv formula), pinned to the map edge.
+- **0.215 – 0.216** Friend box off; health 0-100 under the name (green >= 75, yellow >= 30, red), hidden after 3 s without a packet. Tag range 150 m.
+- **0.217** Co-op saves in `savecoop\` (the three save path strings switched in a Host/Join role, restored on leaving the lobby; profiles copied once; host saves received by the client go there too). kernel32: CreateDirectoryA, CopyFileA; kernel32.lib rebuilt with `dlltool -k`.
+- **0.218** Client dropped all host effects at the taxi mission (it loads first on a mission change): stale rule now host start > client start + 20 s. Host holds a mid-mission RECLOAD / RECLOADFULL until the client is within 10 m ("Both players must be here").
+
+## 0.207 – 0.213: dialogues, Retry in own cars, traffic slot (2026-11-14)
+- **0.207** NPC dialogue subtitles on the client: ENTITY_TALK / ENTITY_TEXT (enemy ops), HUMAN_TALK, HUMAN_STOPTALK, SUBTITLE sent by the host and replayed in the client's script copy. On DIALOG_BEGIN the client is moved 1.2 m beside the host and its controls are locked until DIALOG_END.
+- **0.208** Client crash at the start of a conversation fixed (teleport called as ACTOR_SETPOS does: stdcall on 0x5D92D0(game)). *Confirmed: conversations and subtitles work.*
+- **0.209 – 0.212** Retry after the city load: the client's garage car copy named "coopc_N" on the host and followed by hash; copies from a save adopted; fixed Retry spot after the bar's garage; host moved back into its own last car; client retakes the wheel of its own car; signed time check. *Confirmed: Retries keep each player in its own car.*
+- **0.213** Client traffic: the manager's last slot never spawned (0x4AB910 free-slot checks); both checks skipped for the mirror's own call.
+
+## 0.201 – 0.206: garage exit, ESC without pause (2026-11-14)
+- **0.201** Client reseated at the wheel after the load (car facing fixed).
+- **0.202 – 0.204** LOADDO diagnostic decoded the garage exit script (DETECTOR_INRANGE, nearest actor within 5 m, CHANGE_MISSION); loaddo crash fixed. Retry rebuild of the client's car (8 m in front, autosave "coop_car" reused). Client game-over menu never shown: dark "Waiting for host..." until the host's Retry. *0.204: both players in one car pass the garage exit.*
+- **0.205 – 0.206** ESC menu keeps the world running (menu call site 0x5BE975 `xor dl,dl` -> `mov dl,1`; Game.exe encodes it 32 D2). *Confirmed.*
+
 ## 0.196 – 0.200: scene changes together, cops, exit (2026-11-14)
 - **0.196** Client "Exit game" hang: script holds off for 60 s after the in-game menu returns "leave" (speculative). STALL diagnostic and lobby-thread log flush.
 - **0.197** Client crash after the garage -> city load fixed (NPC / driver / traffic / door caches dropped on every scene change). **Scene exit together:** the host holds CHANGE_MISSION until both players are close; "Both players must be at the exit" message. Car carry-over through the load (MCZ1: on foot / riding / driving + model).
