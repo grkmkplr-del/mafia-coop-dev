@@ -6,6 +6,29 @@ Dates come from NOTES.md where it gives them, otherwise from the file dates of t
 
 ---
 
+## 0.196 – 0.200: scene changes together, cops, exit (2026-11-14)
+- **0.196** Client "Exit game" hang: script holds off for 60 s after the in-game menu returns "leave" (speculative). STALL diagnostic and lobby-thread log flush.
+- **0.197** Client crash after the garage -> city load fixed (NPC / driver / traffic / door caches dropped on every scene change). **Scene exit together:** the host holds CHANGE_MISSION until both players are close; "Both players must be at the exit" message. Car carry-over through the load (MCZ1: on foot / riding / driving + model).
+- **0.198** Exit zone 10 m. The car the game re-creates after the load (only on the driver's side) is built on the other side too, by name and model.
+- **0.199 – 0.200** Frozen old puppet in the air after a scene change: the old puppet frame is parked under the map (current parent tracked on each relink).
+
+## 0.188 – 0.195: Load Game together, cops (2026-11-14)
+- **0.188 – 0.189** Experiments against walking through mirrored traffic cars on the client (rest logic, mission+0xEC). No effect / worse: reverted to 0.187.
+- **0.190** **Load Game together:** the host sends its save file to the client (MSV1 chunks with crc, MSV2 resend), the client writes it and loads the same save. *Tested OK (Molotov Party).*
+- **0.191** Host crash on Retry (state load into a freed coop car) fixed; all car references dropped on Retry / restart.
+- **0.192** Companions that climbed into the host's copy of the client's car are moved back into the host's car. COPDIAG.
+- **0.193** Client crash in car scans (scan past the car struct end) fixed.
+- **0.194** Client bullets passed through police pool cops (no hit spheres on the client): spheres made for streamed NPCs that have none.
+- **0.195** Cops killed by the client fall on both sides (dead NPCs keep following the host's frames). *Accepted.*
+
+## 0.177 – 0.187: Retry fixes, client's own car, chase car (2026-11-14, backup 0.187)
+- **0.177** Client hang after Retry fixed: "host plays" also needs no black fade (0x8000) and no recent cutscene; any cutscene releases the gate; the client's own cutscene ops wait while a replayed one plays.
+- **0.178** Host death without ENDOFMISSION restarts the client with the host's next start. Driver choice after Retry fixed. Roadblock replay after Retry delayed / skipped (client hang at the 2nd Retry).
+- **0.179 – 0.181** Stale world packets dropped during restarts. "Tommy clones" after Retry (old puppet / proxy actor left in the world) parked under the map and frozen.
+- **0.182 – 0.183** **Client's own mission car:** when a script seats the player in the mission car, each side builds a copy of it ("coop_car") 3.6 m to the left and the client drives it. *Tested OK (taxi).*
+- **0.184 – 0.186** **Chase car sync:** AI-driven mission cars streamed from the host (MAC1). Client crash in car_recv on a freed car fixed.
+- **0.187** Coop car built 0.7 m higher (fell through the road). *Known good: own taxi, chase car sync.*
+
 ## 0.174 – 0.176: crash report, HUD and mission start fixes (2026-11-14)
 - **0.174** Crash reporter (vectored exception handler: code, address, registers, stack code addresses). HUD flag word logging. Opcode names for music, subtitles, autosave etc.
 - **0.175** Mission start in a car: the host drives if the mission put both players in the car. Client crash at the end-of-mission cutscene fixed (a replayed cutscene no longer releases the client's script gate). Client HUD follows the host's HUD state (packet "HUD1"): HUD comes back after Retry.
