@@ -6,6 +6,29 @@ Dates come from NOTES.md where it gives them, otherwise from the file dates of t
 
 ---
 
+## 0.174 – 0.176: crash report, HUD and mission start fixes (2026-11-14)
+- **0.174** Crash reporter (vectored exception handler: code, address, registers, stack code addresses). HUD flag word logging. Opcode names for music, subtitles, autosave etc.
+- **0.175** Mission start in a car: the host drives if the mission put both players in the car. Client crash at the end-of-mission cutscene fixed (a replayed cutscene no longer releases the client's script gate). Client HUD follows the host's HUD state (packet "HUD1"): HUD comes back after Retry.
+- **0.176** Client script gate waits until the host has been in game for 3 s, so the client reaches its own opening cutscene at the taxi mission start.
+- Open: the mission's chase car is not synced.
+
+## 0.155 – 0.173: cutscenes together, lobby, New Game together (2026-11-13 – 2026-11-14)
+- **0.155 – 0.157** Cutscenes start on both sides together (RECLOAD / RECLOADFULL held until the other side is ready, 60 s host timeout). Window messages pumped while waiting ("not responding" fixed). Cutscene packet length fixed.
+- **0.158** First lobby (separate window, "Host ol" / "Katil").
+- **0.159 – 0.160** Main menu reverse engineered (menu items, .mnu records, vtables). Cutscene packet magic clash fixed (MCS1 -> MCU1).
+- **0.161** **Lobby inside the game's own main menu:** Host Game (name, port, Create server) / Join Game (name, host IP, port, Join). Host binds 0.0.0.0:<port>, client sends to IP:port; settings saved to coop.ini. Cutscene skip only when both press skip (SA:COOP style), with "Waiting for the other player to skip..." overlay. Frame hook so the socket is read during cutscenes.
+- **0.162 – 0.168** Lobby drawing and layout fixed (one "Host/Join Game" line under Quit, pages reuse the menu's own lines). Typing names / IP / port works (GetAsyncKeyState). Load Game from the host lobby (client needs the same save). "No server found" after 5 s; Back from a lobby closes the socket.
+- **0.166 – 0.168** *Tested end to end:* host New Game from the lobby, client follows, intro cutscene skipped only when both pressed.
+- **0.169 – 0.171** Host crash at the first mission (taxi) fixed: a new scene rebuilds the puppet and proxy. Client hang in the intro fixed (script gate no longer freezes during a cutscene). Skip vote timing.
+- **0.172 – 0.173** Cutscene opcodes never gated (client hang at the taxi mission start fixed). Taxi start: the client rides in the rear seat. Retry at the taxi mission works (host stops waiting for a frozen client). Skip lag removed.
+
+## 0.148 – 0.154: arrest of the client, police HUD, roadblocks after Retry (2026-11-13, backups 0.149, 0.154)
+- **0.148** The host's cops arrest the client (arrest action detoured: no host camera freeze, "MAR1" to the client, which plays the arrest on its own player).
+- **0.149** No game-over menu on the client after an arrest; it restarts with the host's Retry. Client shows the handcuff icon from the host's police entry ("MWS1"). *Known good.*
+- **0.150** Red crime text on the left shown on the client ("MTX1").
+- **0.151 – 0.153** Police pool humans named and tracked by pool index; pool cops re-tracked after Retry; host's last roadblock replayed once per mission.
+- **0.154** After a Retry the host's cops and police car no longer vanish on the client (roadblock replayed 2 s after the client comes back). *Known good.*
+
 ## 0.145 – 0.147: police and client crimes (2026-11-13)
 - **0.145** The host's police learn about the client's crimes by replaying the game's own "reporter" calls (packet MCX1) instead of copying flags.
 - **0.146** Diagnostics: why the host's police do not always react to a replayed client crime.

@@ -37,6 +37,9 @@ IMP HANDLE WINAPI CreateThread(void *, u32, u32(WINAPI *)(void *), void *, u32, 
 IMP void WINAPI Sleep(u32);
 IMP HANDLE WINAPI CreateMutexA(void *, BOOL, const char *);
 IMP u32 WINAPI GetLastError(void);
+IMP void *WINAPI AddVectoredExceptionHandler(u32, long(WINAPI *)(void *));
+IMP u32 WINAPI GetPrivateProfileStringA(const char *, const char *, const char *, char *, u32, const char *);
+IMP BOOL WINAPI WritePrivateProfileStringA(const char *, const char *, const char *, const char *);
 /* user32 */
 IMP HANDLE WINAPI FindWindowExA(HANDLE, HANDLE, const char *, const char *);
 IMP u32 WINAPI GetWindowThreadProcessId(HANDLE, u32 *);
@@ -57,6 +60,12 @@ IMP HANDLE WINAPI CreateWindowExA(u32, const char *, const char *, u32, int, int
 IMP long WINAPI DefWindowProcA(HANDLE, u32, u32, long);
 IMP BOOL WINAPI ShowWindow(HANDLE, int);
 IMP BOOL WINAPI DestroyWindow(HANDLE);
+IMP BOOL WINAPI SetWindowTextA(HANDLE, const char *);
+IMP BOOL WINAPI EnableWindow(HANDLE, BOOL);
+IMP long WINAPI SetWindowLongA(HANDLE, int, long);
+IMP short WINAPI GetAsyncKeyState(int);
+IMP HANDLE WINAPI GetForegroundWindow(void);
+IMP long WINAPI CallWindowProcA(void *, HANDLE, u32, u32, long);
 IMP BOOL WINAPI GetWindowRect(HANDLE, RECT_ *);
 IMP HANDLE WINAPI BeginPaint(HANDLE, PAINTSTRUCT_ *);
 IMP BOOL WINAPI EndPaint(HANDLE, const PAINTSTRUCT_ *);
@@ -74,6 +83,7 @@ IMP int WINAPI sendto(u32, const void *, int, int, const void *, int);
 IMP int WINAPI recvfrom(u32, void *, int, int, void *, int *);
 IMP int WINAPI ioctlsocket(u32, long, u32 *);
 IMP int WINAPI setsockopt(u32, int, int, const void *, int);
+IMP int WINAPI closesocket(u32);
 
 /* ---- hook sites (Game.exe, image base 0x400000) ---- */
 #define BASE_SITE 0x0046D3FEu /* mov eax,[eax]; dec eax; cmp eax,0x18b */
@@ -147,6 +157,12 @@ static u32 g_upd_skipped, g_upd_called;
 #define PHIT_MAGIC 0x3248434Du /* "MCH2": host -> client, the client's Tommy (proxy on the host) was hit */
 static int g_proxy_on;
 static u32 g_proxy, g_proxy_mission, g_proxy_failed, g_proxy_hits, g_phit_rx;
+static u32 g_cs_hold_last;   /* 0.172: forward (gate) */
+static u32 g_cs_replayed_t, g_scene_t;   /* 0.175 */
+static int g_dark;
+static int cs_playing(void);
+static volatile u32 g_host_hud, g_host_hud_t, g_host_ingame_since;
+static u32 g_puppet, g_puppet_mission, g_puppet_failed, g_puppet_rseq;   /* 0.171: moved up */
 static void proxy_tick(u32 mission);
 static void install_player_hooks(void);
 static int g_proxy_type = 27;
@@ -174,6 +190,14 @@ static void pcar_recv(void *buf, int len);
 static void rb_recv(void *buf, int len);
 static void rbc_recv(void *buf, int len);
 static void crime_recv(void *buf, int len);
+#define LB_MAGIC 0x31424C4Du /* "MLB1": both ways, lobby hello / start (0.158) */
+static void lb_recv(void *buf, int len, void *from);
+static void net_rx(u32 now);
+static volatile u32 g_net_rx_t;
+static u32 g_net_port = 27801, g_net_ip = 0x0100007Fu;   /* 0.161: chosen in the menu lobby */
+#define CS_MAGIC 0x3155434Du /* "MCU1" (0.160: "MCS1" was STATUS_MAGIC, every cutscene packet went to status_recv): both ways, cutscene state {waiting at RECLOAD, playing, wants to skip} (0.155) */
+static void cs_recv(void *buf, int len);
+static int cs_hold(u32 op);
 #define TX_MAGIC 0x3158544Du /* "MTX1": host -> client, red crime text id for the client's HUD (0.150) */
 static void tx_recv(void *buf, int len);
 #define WS_MAGIC 0x3153574Du /* "MWS1": host -> client, the proxy's police entry (wanted state, for the client's HUD) (0.149) */
@@ -260,6 +284,9 @@ static u32 g_seq, g_lastsend, g_rx, g_rx_last_t;
 static volatile int g_win_result; /* set by the window thread, logged by the game thread: 0 pending, >0 moved (x+1), -1 not found */
 static int g_net_started, g_win_logged;
 static int g_slot = -1;
+static int g_lobby_on;
+static u32 WINAPI lobby_thread(void *arg);
+static void client_role_patches(void);
 static float g_rpos[3], g_rrot[4];
 static char g_rsector[32], g_puppet_sector[32], g_my_sector[32];
 static float g_sector_off[3];
@@ -341,9 +368,16 @@ static void npc_probe_paulie(void);
 static u32 str_hash(const char *nm);
 static int g_pos_ms_fwd;
 static u32 g_lastpos_fwd;
+static void cs_tick(u32 now);
+static int role_commit(int role, const char *why);
+static volatile u32 g_tick_t;
+static float *player_pos(void);
 static void tick(void) {
     u32 now = GetTickCount();
-    if (!g_net_started) { g_net_started = 1; net_init(); }
+    if (g_role < 0 && !g_lobby_on && player_pos()) role_commit(g_slot, "a mission started without a lobby choice");   /* 0.158 */
+    if (!g_net_started && g_role >= 0) { g_net_started = 1; net_init(); }
+    g_tick_t = now;
+    cs_tick(now);   /* 0.155 */
     if (g_role == 1 && g_replay_on && !g_replaying) eff_apply_queue();
     if (!g_win_logged && g_win_result) {
         g_win_logged = 1;
@@ -392,6 +426,43 @@ static void tick(void) {
                 g_reload_t = 0;
             } else p = 0;
         }
+        {   /* 0.171: the intro and the first mission share one mission object: the scene was reloaded under the same
+               pointer, and the puppet frame and the proxy actor of the old scene were freed but still used (host crash
+               ~300 ms into the first mission, twice). A new or vanished player = a new scene: forget both (no touching) */
+            static u32 last_p, last_pf;
+            u32 pf = p ? rd(p + 0x68) : 0;
+            if ((last_p && (p != last_p || pf != last_pf)) && (g_puppet || g_proxy)) {
+                put("scene: the player changed (reload), puppet and proxy dropped\r\n");
+                g_puppet = 0; g_puppet_failed = 0; g_pbcount = 0; g_puppet_sector[0] = 0;
+                g_proxy = 0; g_proxy_failed = 0;
+            }
+            if (p && p != last_p) g_scene_t = now;
+            last_p = p; last_pf = pf;
+        }
+        {   /* 0.174 diagnostic: the HUD's flag word (hud 0x6BF980 +0x40A4; 0x8000 = fade). Client: a frozen speedometer while
+               riding, and every HUD gone after a Retry. Log each change with the player's car / seat */
+            static u32 last = 0xFFFFFFFFu, nlog;
+            u32 *hfp = (u32 *)(0x006BF980u + 0x40A4);
+            /* 0.175: a passenger shows no car HUD (0x80002 is set on getting in at the wheel; the game does not clear it
+               when we move the player to a back seat: frozen speedometer) */
+            if (p && rd(p + 0x98) && rd(p + 0xAC) != 0 && (*hfp & 0x80002u)) { *hfp &= ~0x80002u; put("HUD: passenger, car HUD off\r\n"); }
+            /* 0.175: client: the "HUD on" bits follow the host's (0.174 log: after a Retry the client kept 0x800 "hidden"
+               from a replayed cutscene and never got 0x4 / 0x20000000 / 0x40000000: no HUD at all). Not while dark,
+               not during my own cutscene. */
+            if (g_role == 1 && p && !g_dark && g_host_hud_t && now - g_host_hud_t < 2000 && !cs_playing()) {
+                const u32 M = 0x60004804u;
+                u32 want = (*hfp & ~M) | (g_host_hud & M);
+                if (want != *hfp) *hfp = want;
+            }
+            u32 hf = *hfp;
+            if (hf != last && nlog < 300) {
+                nlog++;
+                put("HUDFLAGS "); putx(last); put(" -> "); putx(hf); put(" changed "); putx(last ^ hf);
+                put(" incar "); putx(p ? rd(p + 0x98) : 0); put(" seat "); putn(p ? rd(p + 0xAC) : 0); put(" state "); putn(p ? rd(p + 0x40C) : 0);
+                put(" t="); putn(now - g_t0); put("\r\n");
+                last = hf;
+            }
+        }
         puppet_tick(m, p);
         if (m && p) proxy_tick(m);
         if (m && p) death_tick(m, p);
@@ -417,7 +488,17 @@ static void tick(void) {
                 if (m != g_gate_mission) { g_gate_mission = m; g_mission_t = now; g_gating = 0; }
                 if (!g_mission_t) g_mission_t = now; /* player back after a load: start the gate delay again */
                 if (g_last_recwait && now - g_last_recwait < 3000) g_mission_t = now; /* still in a cutscene: wait for it to end */
-                if (!g_gating && g_mission_t && now - g_mission_t >= (u32)g_gate_delay) {
+                /* 0.170: also while the recorder plays: the intro waits without RECWAITFOREND, the gate froze the client's
+                   scripts in the middle of it and the game hung (25 million blocked commands in 30 s, no skip possible) */
+                /* 0.175: not for a cutscene replayed from the host (the client's own scripts are elsewhere: released they ran
+                   their own cutscene code on top of it and the recorder crashed at 0x59A2AC, end of mission 1) */
+                int own_cs = ((u8(THISCALL *)(u32))0x0059E2D0u)(0x00647900u) && !(g_cs_replayed_t && now - g_cs_replayed_t < 120000);
+                if (!((u8(THISCALL *)(u32))0x0059E2D0u)(0x00647900u) && g_cs_replayed_t && now - g_cs_replayed_t > 3000) g_cs_replayed_t = 0;
+                if (own_cs || (g_cs_hold_last && now - g_cs_hold_last < 3000)) { g_mission_t = now; if (g_gating) { g_gating = 0; put("gate: cutscene, scripts released\r\n"); } }
+                /* 0.176: and only once the host itself plays for 3 s (0.175: at the taxi start the client froze 3 s after its
+                   player appeared, before its own opening cutscene, still behind the black fade: black screen for ever) */
+                int host_plays = g_host_ingame_since && now - g_host_ingame_since > 3000 && now - g_host_hud_t < 2000;
+                if (!g_gating && g_mission_t && now - g_mission_t >= (u32)g_gate_delay && host_plays) {
                     g_gating = 1;
                     put("gate: client scripts frozen ("); putn((u32)g_gate_delay); put(" ms after the player appeared)\r\n");
                 }
@@ -433,13 +514,17 @@ static void tick(void) {
 void __cdecl on_base(u8 *script, u32 *instr) {
     u32 op = instr[0];
     g_total++;
+    if ((op == 44 || op == 45) && !g_replaying && cs_hold(op)) { tick(); g_gate_now = 1; return; }   /* 0.155: RECLOAD / RECLOADFULL waits for the other player */
     if (g_role == 1) reg_script(script);
     /* RECWAITFOREND (0x2E) is a wait on this copy's own cutscene recording: let it run, or a cutscene that started here never ends */
     if (g_role == 1 && op == 0x2E && !g_replaying) {
         g_last_recwait = GetTickCount();
         if (g_gating) { g_gating = 0; g_mission_t = 0; put("gate: a cutscene is playing here, scripts released until it ends\r\n"); }
     }
-    if (g_role == 1 && g_gating && !g_replaying && op != 0x2E) { tick(); g_gate_now = 1; g_blocked_base++; return; }
+    /* 0.172: the cutscene ops (RECLOAD 44, RECLOADFULL 45, RECWAITFOREND 46) always run on the client: 0.171 froze the
+       client at the taxi mission's RECLOADFULL: cs_hold said "start", the gate said "wait", for ever (2.6 million log
+       lines, the client hung) */
+    if (g_role == 1 && g_gating && !g_replaying && op != 0x2E && op != 0x2C && op != 0x2D) { tick(); g_gate_now = 1; g_blocked_base++; return; }
     if (g_replaying) return; /* the replayed instruction runs normally; no logging, no re-send */
     /* saves stay host-only: AUTOSAVEGAME (0x81), AUTOSAVEGAMEFULL (0x82) */
     if (g_role == 0 && g_replay_on && op < 0x190 && (EFFECT_OPS[op >> 3] >> (op & 7) & 1) && op != 0x81 && op != 0x82 && op != 0x2E /* RECWAITFOREND (46): a wait, not a change */) eff_send(script, op);
@@ -701,13 +786,22 @@ static void net_init(void) {
     g_sock = socket(2 /* AF_INET */, 2 /* SOCK_DGRAM */, 17 /* UDP */);
     if (g_sock == 0xFFFFFFFFu) { put("net: socket FAILED\r\n"); return; }
     int base = cfg("port", 27801);
-    sockaddr_in me = {2, hton16((unsigned short)(base + g_slot)), 0x0100007Fu /* 127.0.0.1 */, {0}};
+    sockaddr_in me = {2, hton16((unsigned short)(base + g_role)), 0x0100007Fu /* 127.0.0.1 */, {0}};   /* 0.158: port by role (host base, client base+1) */
+    if (g_lobby_on) {   /* 0.161: menu lobby: the host listens on its port on every interface, the client on any free port */
+        me.addr = 0; me.port = g_role == 0 ? hton16((unsigned short)g_net_port) : 0;
+    }
     if (bind(g_sock, &me, sizeof(me)) != 0) { put("net: bind FAILED\r\n"); g_sock = 0xFFFFFFFFu; return; }
     u32 nb = 1; ioctlsocket(g_sock, (long)0x8004667Eu /* FIONBIO */, &nb);
     { int sz = 1 << 20; setsockopt(g_sock, 0xFFFF /* SOL_SOCKET */, 0x1002 /* SO_RCVBUF */, &sz, sizeof(sz));
       setsockopt(g_sock, 0xFFFF, 0x1001 /* SO_SNDBUF */, &sz, sizeof(sz)); }
-    g_peer.family = 2; g_peer.port = hton16((unsigned short)(base + (1 - g_slot))); g_peer.addr = 0x0100007Fu;
-    put("net: udp 127.0.0.1:"); putn((u32)(base + g_slot)); put(" -> peer :"); putn((u32)(base + 1 - g_slot)); put("\r\n");
+    g_peer.family = 2; g_peer.port = hton16((unsigned short)(base + (1 - g_role))); g_peer.addr = 0x0100007Fu;
+    if (g_lobby_on) {
+        if (g_role == 0) { g_peer.port = 0; g_peer.addr = 0; put("net: host on udp port "); putn(g_net_port); put(", the client's address comes with its first packet\r\n"); }
+        else { g_peer.port = hton16((unsigned short)g_net_port); g_peer.addr = g_net_ip;
+               put("net: client -> "); putn(g_net_ip & 255); put("."); putn((g_net_ip >> 8) & 255); put("."); putn((g_net_ip >> 16) & 255); put("."); putn(g_net_ip >> 24); put(":"); putn(g_net_port); put("\r\n"); }
+        return;
+    }
+    put("net: udp 127.0.0.1:"); putn((u32)(base + g_role)); put(" -> peer :"); putn((u32)(base + 1 - g_role)); put("\r\n");
 }
 
 static void net_tick(u32 now, float *pos, float *rot, const char *sector) {
@@ -720,6 +814,13 @@ static void net_tick(u32 now, float *pos, float *rot, const char *sector) {
         sendto(g_sock, &p, sizeof(p), 0, &g_peer, sizeof(g_peer));
         g_lastsend = now;
     }
+    net_rx(now);
+}
+/* 0.161: the receive half, also called every frame from the frame hook (0.160: the client ran no script commands during
+   its cutscene, so nothing was read or sent and the host skipped alone) */
+static void net_rx(u32 now) {
+    if (g_sock == 0xFFFFFFFFu) return;
+    g_net_rx_t = GetTickCount();
     static u8 rbuf[sizeof(pkt_bones) + 16 > 8400 ? sizeof(pkt_bones) + 16 : 8400];
     for (int i = 0; i < 512; i++) {
         sockaddr_in from; int fl = sizeof(from);
@@ -748,7 +849,17 @@ static void net_tick(u32 now, float *pos, float *rot, const char *sector) {
         if (magic == CX_MAGIC) { cx_recv(rbuf, n); continue; }
         if (magic == AR_MAGIC) { ar_recv(rbuf, n); continue; }
         if (magic == WS_MAGIC) { ws_recv(rbuf, n); continue; }
+        if (magic == 0x31445548u && n == 16) {
+            u32 hh = ((u32 *)rbuf)[1], hp = ((u32 *)rbuf)[2];
+            if (hp) { g_host_hud = hh; g_host_hud_t = GetTickCount(); }
+            /* 0.176: "the host plays": its player exists, HUD on foot/in game (0x4), not hidden for a cutscene (0x800) */
+            if (hp && (hh & 0x4u) && !(hh & 0x800u)) { if (!g_host_ingame_since) g_host_ingame_since = GetTickCount(); }
+            else g_host_ingame_since = 0;
+            continue;
+        }
         if (magic == TX_MAGIC) { tx_recv(rbuf, n); continue; }
+        if (magic == CS_MAGIC) { cs_recv(rbuf, n); continue; }
+        if (magic == LB_MAGIC) { lb_recv(rbuf, n, &from); continue; }
         if (magic == DRV_MAGIC || magic == DRV2_MAGIC) { drv_recv(rbuf, n); continue; }
         if (magic == DM_MAGIC) { dm_recv(rbuf, n); continue; }
         if (magic == DEAD_MAGIC) { dead_recv(rbuf, n); continue; }
@@ -818,7 +929,6 @@ typedef float *(THISCALL *frame_get_rot_t)(u32 f);
 #define FN_GET_ROT 0x0047A810u
 
 static int g_puppet_on, g_rotate = 1;
-static u32 g_puppet, g_puppet_mission, g_puppet_failed, g_puppet_rseq;
 static u32 vfn(u32 obj, u32 off) { return *(u32 *)(*(u32 *)obj + off); }
 
 static void puppet_tick(u32 mission, u32 player) {
@@ -1192,6 +1302,7 @@ static void eff_apply_queue(void) {
         /* the executor's advance (0x46CB40) writes +0x1C ip, +0x20 previous ip and +0x24 wait timer: restore all three */
         u32 s_ip = *(u32 *)(sc + 0x1C), s_prev = *(u32 *)(sc + 0x20), s_timer = *(u32 *)(sc + 0x24);
         *(u32 *)(sc + 0x1C) = e->ip;
+        if (e->op == 0x2C || e->op == 0x2D) g_cs_replayed_t = GetTickCount();   /* 0.175: a cutscene of the host's script */
         g_replaying = 1;
         ((void(THISCALL *)(u32, u32))vfn((u32)sc, 0x1C))((u32)sc, 0);
         g_replaying = 0;
@@ -1550,6 +1661,8 @@ static void status_tick(u32 now, u32 player) {
     g_last_status = now;
     pkt_status st = {STATUS_MAGIC, g_epoch, player != 0, g_epoch_retry};
     sendto(g_sock, &st, sizeof(st), 0, &g_peer, sizeof(g_peer));
+    {   u32 hu[4] = { 0x31445548u /* "HUD1" */, rdf(0x006BF980u + 0x40A4), player != 0, 0 };   /* 0.175: my HUD flags */
+        sendto(g_sock, hu, sizeof(hu), 0, &g_peer, sizeof(g_peer)); }
 }
 static void status_recv(void *buf, int len) {
     pkt_status *st = (pkt_status *)buf;
@@ -1880,7 +1993,10 @@ static void proxy_tick(u32 mission) {
             put("proxy: mission+0xEC list:");
             for (u32 q = b; q && q < e && q < b + 64 * 4; q += 4) {
                 u32 x = rdf(q); if (x == a) in = 1;
-                put(" \""); putsafe(frame_name(rdf(x + 0x68)), 16); put("\"/"); putn(rdf(x + 0x10)); put("/"); putx(rdf(x + 0x5FC));
+                if (!okp(x, 0x600)) { put(" <bad>"); continue; }   /* 0.169: the host crashed here at a mission start */
+                { u32 fr = rdf(x + 0x68); const char *nm = okp(fr, 0x104) ? frame_name(fr) : "";
+                  if (*nm && IsBadReadPtr(nm, 16)) nm = "?";
+                  put(" \""); putsafe(nm, 16); } put("\"/"); putn(rdf(x + 0x10)); put("/"); putx(rdf(x + 0x5FC));
             }
             if (!in && b && e && cap > e) { *(u32 *)e = a; *(u32 *)(m + 0xF4) = e + 4; put(" -> proxy appended"); }
             else if (!in) put(" -> NOT appended (no room)");
@@ -1984,7 +2100,7 @@ static u32 menu_call(u32 obj) {
     return r;
 }
 static int g_wipe;        /* host: 1 = client died, run our own game over */
-static int g_dark;        /* client: dark and frozen until the restart */
+static int g_dark;        /* client: dark and frozen until the restart (0.175: declared early too) */
 static u32 g_rb_lift_t;
 static u32 g_dark_t;
 static void wipe_send(void) {
@@ -2014,14 +2130,17 @@ static void dark_overlay(void) {   /* "Waiting for host..." on the black screen,
 }
 /* "Waiting for host..." as a small window of our own on top of the game window (it does not depend on what the game draws).
    Its own thread owns it: it appears while the client is dark and goes away after the restart. */
+static volatile const char *g_ovl_text = "Waiting for host...";
+static volatile int g_ovl_cs;   /* 0.156: also shown while a cutscene start waits for the other player */
+static volatile const char *g_ovl_sk;   /* 0.161: skip vote text */
 static long WINAPI ovl_proc(HANDLE h, u32 msg, u32 wp, long lp) {
     if (msg == 0x000F /* WM_PAINT */) {
         PAINTSTRUCT_ ps; HANDLE dc = BeginPaint(h, &ps);
         RECT_ r; GetClientRect(h, &r);
         FillRect(dc, &r, GetStockObject(4 /* BLACK_BRUSH */));
         SetBkMode(dc, 1); SetTextColor(dc, 0x00E0E0E0);
-        static const char m1[] = "Waiting for host...";
-        TextOutA(dc, (r.r - r.l) / 2 - 62, (r.b - r.t) / 2 - 8, m1, sizeof(m1) - 1);
+        const char *m1 = (const char *)(g_ovl_sk ? g_ovl_sk : g_ovl_text); int n1 = 0; while (m1[n1]) n1++;
+        TextOutA(dc, (r.r - r.l) / 2 - n1 * 7 / 2, (r.b - r.t) / 2 - 8, m1, n1);
         EndPaint(h, &ps);
         return 0;
     }
@@ -2032,12 +2151,14 @@ static u32 WINAPI ovl_thread(void *arg) {
     (void)arg;
     WNDCLASSA_ wc = {0, (void *)ovl_proc, 0, 0, 0, 0, 0, 0, 0, "coop_wait"};
     RegisterClassA(&wc);
-    HANDLE w = 0;
+    HANDLE w = 0; const char *shown = 0;
     for (;;) {
-        int want = g_dark && !g_reload_t;
+        int want = (g_dark && !g_reload_t) || g_ovl_cs || g_ovl_sk;
+        const char *cur = (const char *)(g_ovl_sk ? g_ovl_sk : g_ovl_text);
+        if (w && cur != shown) { DestroyWindow(w); w = 0; }   /* 0.161: new text -> new window (it paints once) */
         if (want && !w && g_game_hwnd) {
-            RECT_ r; GetWindowRect(g_game_hwnd, &r);
-            int ww = 260, hh = 44, x = (r.l + r.r) / 2 - ww / 2, y = (r.t + r.b) / 2 - hh / 2;
+            RECT_ r; GetWindowRect(g_game_hwnd, &r); shown = cur;
+            int ww = 360, hh = 44, x = (r.l + r.r) / 2 - ww / 2, y = g_ovl_sk ? r.b - hh - 70 : (r.t + r.b) / 2 - hh / 2;
             w = CreateWindowExA(0x00000008 /* TOPMOST */ | 0x00000080 /* TOOLWINDOW */ | 0x08000000 /* NOACTIVATE */ | 0x00000020 /* TRANSPARENT */,
                                 "coop_wait", "", 0x80000000 /* WS_POPUP */, x, y, ww, hh, 0, 0, 0, 0);
             if (w) ShowWindow(w, 4 /* SW_SHOWNOACTIVATE */);
@@ -2105,7 +2226,10 @@ static u8 g_menu_tramp[16];
 void *g_menu_tramp_p = g_menu_tramp;
 
 static void menu_retry_check(u32 r);
-void __attribute__((cdecl)) menu_res(u32 r) { static u32 n; if (n++ < 200) { put("MENU: result "); putx(r); put("\r\n"); } menu_retry_check(r); }
+static void lobby_menu_result(u32 r);
+static volatile u32 g_menu_open;
+static u32 g_menu_obj;
+void __attribute__((cdecl)) menu_res(u32 r) { static u32 n; g_menu_open = 0; if (n++ < 200) { put("MENU: result "); putx(r); put("\r\n"); } lobby_menu_result(r); menu_retry_check(r); }
 static volatile u32 g_menu_watch, g_menu_done;
 static u32 WINAPI menu_watcher(void *arg) {
     (void)arg;
@@ -2145,7 +2269,7 @@ u32 __attribute__((cdecl)) menu_wait(u32 obj) {
 /* 0.125 diagnostic: every modal menu (0x5EBA40) with its caller, both sides (which one is the arrest game over?) */
 static void arrested(u32 caller);
 void __attribute__((cdecl)) menu_log(u32 ret, u32 obj) {
-    g_menu_caller = ret;
+    g_menu_caller = ret; g_menu_open = 1; g_menu_obj = obj;
     if (ret == 0x0049A459u) arrested(ret);   /* 0.126: the police's game-over menu (0x49A3D3.., text 980000) */
     static u32 n; if (n++ > 200) return;
     u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0;
@@ -3651,6 +3775,112 @@ static void ar_recv(void *buf, int len) {
 /* 0.150: the red crime text on the left: in the cop dispatch 0x49F980 the game shows text 0x866 + entry+0x64 (reason;
    0x89A in one case) at 0x49FF0E and 0x898 at 0x49FFD9 via 0x5F9DE0(0x6BF980, id, 0xFFFF0000), only when the entry's
    actor is the player. Host: for the proxy the id goes to the client ("MTX1"), which shows it the same way. */
+/* 0.155: cutscenes together. Playback is script driven (RECLOAD 44 / RECLOADFULL 45 start it, RECWAITFOREND 46 waits on
+   the recorder 0x647900: playing = 0x59E2D0). The skip key (Space / Enter, 0x5BE9C9) calls 0x59E2A0(0x647900) at 0x5BE9E1.
+   - Start: a script reaching RECLOAD/RECLOADFULL waits (WAIT path, ip not advanced) until the other player is also at it
+     or already in a cutscene; the host gives up after 60 s and goes on alone; a client whose host is already playing
+     (not in a cutscene) goes on and skips its cutscene at once (it joined late).
+   - Skip: a press only marks "wants to skip"; the cutscene is skipped once the other player also wants to, or is not in
+     a cutscene, or has sent nothing for 1 s. Both sides send their state every 250 ms. */
+typedef struct { u32 magic; u8 waiting, playing, skipwant, pad; u32 pad2, pad3; } pkt_cs;   /* 0.157: 16 bytes: net_tick drops packets under 12 bytes (0.156: both sides waited for ever) */
+static pkt_cs g_cs_peer; static u32 g_cs_peer_busy_t, g_cs_peer_skip_t; static u32 g_cs_peer_t, g_cs_wait_t, g_cs_skipwant, g_cs_autoskip, g_cs_hold_last;
+static int cs_playing(void) { return ((u8(THISCALL *)(u32))0x0059E2D0u)(0x00647900u) != 0; }
+static void cs_recv(void *buf, int len) {
+    if (len != (int)sizeof(pkt_cs)) return;
+    pkt_cs *pk = (pkt_cs *)buf;
+    if (pk->waiting != g_cs_peer.waiting || pk->playing != g_cs_peer.playing || pk->skipwant != g_cs_peer.skipwant) {
+        put("CUTSCENE: other player waiting="); putn(pk->waiting); put(" playing="); putn(pk->playing); put(" wants skip="); putn(pk->skipwant); put("\r\n");
+    }
+    g_cs_peer = *pk; g_cs_peer_t = GetTickCount();
+    if (pk->playing || pk->waiting) g_cs_peer_busy_t = g_cs_peer_t;
+    if (pk->skipwant) g_cs_peer_skip_t = g_cs_peer_t;
+}
+static int cs_hold(u32 op) {
+    if (g_role < 0 || g_sock == 0xFFFFFFFFu) return 0;   /* 0.158: no lobby choice / no network: never hold */
+    u32 now = GetTickCount();
+    int fresh = g_cs_peer_t && now - g_cs_peer_t < 1000;
+    if (g_cs_hold_last && now - g_cs_hold_last > 2000) g_cs_wait_t = 0;   /* a new wait */
+    g_cs_hold_last = now;
+    if (!g_cs_wait_t) { g_cs_wait_t = now; put("CUTSCENE: my script reached "); put(op == 45 ? "RECLOADFULL" : "RECLOAD"); put(", waiting for the other player\r\n"); }
+    const char *why = 0;
+    if (fresh && (g_cs_peer.waiting || g_cs_peer.playing)) why = "the other player is ready";
+    /* 0.173: after a Retry the client's scripts are frozen (it follows my effects): it never reaches its own RECLOADFULL,
+       it plays mine when the effect comes. 0.172: the host waited at "Waiting for the client..." for ever */
+    else if (g_role == 0 && fresh && g_cs_peer.pad) why = "the client follows my script";
+    else if (g_role == 0 && now - g_cs_wait_t >= 60000) why = "60 s without the client, going on alone";
+    else if (g_role == 1 && fresh && !g_cs_peer.waiting && !g_cs_peer.playing && now - g_cs_wait_t >= 1500) { why = "the host is already playing: my cutscene will be skipped"; g_cs_autoskip = 1; }
+    else if (g_role == 1 && !fresh && now - g_cs_wait_t >= 60000) why = "60 s without the host, going on alone";
+    if (why) { put("CUTSCENE: start ("); put(why); put(")\r\n"); g_cs_wait_t = 0; g_cs_hold_last = 0; g_ovl_cs = 0; g_ovl_text = "Waiting for host..."; return 0; }
+    /* 0.156: 0.155 log: the host's RECLOADFULL hold happens while the mission is still loading: no frames, no message
+       pump -> "not responding". Keep the window alive here and show our own overlay (the HUD is not drawn). */
+    g_ovl_text = g_role == 0 ? "Waiting for the client..." : "Waiting for the host...";
+    g_ovl_cs = 1;
+    { MSG_ msg; int k = 0; while (k++ < 50 && PeekMessageA(&msg, 0, 0, 0, 1)) { if (msg.msg == 0x0012) break; TranslateMessage(&msg); DispatchMessageA(&msg); } }
+    Sleep(15);
+    return 1;
+}
+void __attribute__((cdecl)) cs_skip_press(void) {
+    if (!g_cs_skipwant) put("CUTSCENE: I pressed skip\r\n");
+    g_cs_skipwant = 1;
+}
+__attribute__((naked)) static void cs_skip_stub(void) {   /* at 0x5BE9E1 (10 bytes) */
+    __asm__ volatile("pushal\n\t" "call _cs_skip_press\n\t" "popal\n\t" "pushl $0x005BE9EB\n\t" "ret\n\t");
+}
+/* 0.161: the game's frame (0x5BE8C0.., runs the recorder 0x599610 every frame, also while a cutscene plays and no script
+   command runs). 0.160 log: the client ran no script command for 9 s in its cutscene: no state went out, the host
+   decided "no word from the other player" and skipped alone. Now the state goes out and comes in from the frame too. */
+void __attribute__((cdecl)) cs_frame(void) {
+    u32 now = GetTickCount();
+    if (g_sock != 0xFFFFFFFFu && g_role >= 0 && now - g_tick_t > 200 && now - g_net_rx_t >= 30) net_rx(now);
+    cs_tick(now);
+}
+__attribute__((naked)) static void frame_stub(void) {   /* at 0x5BE8EF: mov ecx,0x647900; mov edx,[esp+0x10] (9 bytes) */
+    __asm__ volatile("pushal\n\t" "call _cs_frame\n\t" "popal\n\t" "movl $0x00647900, %ecx\n\t" "movl 0x10(%esp), %edx\n\t"
+                     "pushl $0x005BE8F8\n\t" "ret\n\t");
+}
+static void install_cs_hook(void) {
+    static const u8 pr[10] = { 0xB9, 0x00, 0x79, 0x64, 0x00, 0xE8, 0xB5, 0xF8, 0xFD, 0xFF };
+    int ok = 1; for (int k = 0; k < 10; k++) if (((u8 *)0x005BE9E1u)[k] != pr[k]) ok = 0;
+    put(ok && detour(0x005BE9E1u, 10, (void *)cs_skip_stub) ? "CUTSCENE: skip hook installed\r\n" : "CUTSCENE: skip hook NOT installed (bytes)\r\n");
+    static const u8 pf[9] = { 0xB9, 0x00, 0x79, 0x64, 0x00, 0x8B, 0x54, 0x24, 0x10 };
+    ok = 1; for (int k = 0; k < 9; k++) if (((u8 *)0x005BE8EFu)[k] != pf[k]) ok = 0;
+    put(ok && detour(0x005BE8EFu, 9, (void *)frame_stub) ? "CUTSCENE: frame hook installed\r\n" : "CUTSCENE: frame hook NOT installed (bytes)\r\n");
+}
+static void cs_tick(u32 now) {
+    static u32 last, lt;
+    int playing = cs_playing();
+    int fresh = g_cs_peer_t && now - g_cs_peer_t < 1000;
+    int waiting = g_cs_hold_last && now - g_cs_hold_last < 500;
+    if (g_ovl_cs && !waiting) { g_ovl_cs = 0; g_ovl_text = "Waiting for host..."; }
+    if (!playing) g_cs_skipwant = 0;
+    if (playing && g_cs_autoskip) { g_cs_autoskip = 0; put("CUTSCENE: skipped (joined late)\r\n"); ((void(THISCALL *)(u32))0x0059E2A0u)(0x00647900u); playing = 0; }
+    const char *sk = 0;
+    if (playing && g_cs_skipwant) {
+        /* 0.161: only when both pressed (as in SA:COOP); alone only if the other player is plainly in the game (not
+           waiting, not in a cutscene, heard from within 1 s) or has been silent for 10 s (gone) */
+        /* 0.169: "in the game" only after 3 s without any cutscene there: the intro is several cutscenes in a row and
+           0.168 skipped alone in the gap between two of them (the host went on to the next mission and crashed) */
+        int ingame = fresh && !g_cs_peer.playing && !g_cs_peer.waiting && now - g_cs_peer_busy_t > 5000;
+        int gone = !g_cs_peer_t || now - g_cs_peer_t > 10000;
+        if ((fresh && (g_cs_peer.skipwant || now - g_cs_peer_skip_t < 2500)) || ingame || gone) {   /* 0.171: the other side may already have skipped (it saw my vote first) */
+            put("CUTSCENE: skipped ("); put(gone ? "no other player" : ingame ? "the other player is not in a cutscene" : "both pressed skip"); put(")\r\n");
+            /* 0.173: tell the other side at once that I voted too (0.172: my vote was cleared before it went out, the other
+               side only went on after its 5 s "not in a cutscene" rule: the 3 s lag) */
+            if (g_sock != 0xFFFFFFFFu) { pkt_cs v = { CS_MAGIC, 0, 1, 1, 0, 0, 0 }; for (int k = 0; k < 3; k++) sendto(g_sock, (const char *)&v, sizeof(v), 0, &g_peer, sizeof(g_peer)); }
+            g_cs_skipwant = 0;
+            ((void(THISCALL *)(u32))0x0059E2A0u)(0x00647900u);
+            playing = 0;
+        } else sk = "Waiting for the other player to skip...";
+    } else if (playing && fresh && g_cs_peer.playing && g_cs_peer.skipwant) sk = "The other player wants to skip: press Space";
+    (void)lt;
+    g_ovl_sk = sk;
+    static u32 sent_want;
+    int changed = (g_cs_skipwant ? 1u : 0u) != sent_want;   /* 0.173: a new vote goes out at once, not with the next 250 ms */
+    if (g_sock == 0xFFFFFFFFu || (now - last < 250 && !changed)) return;
+    last = now; sent_want = g_cs_skipwant ? 1 : 0;
+    pkt_cs pk = { CS_MAGIC, (u8)waiting, (u8)playing, (u8)(g_cs_skipwant ? 1 : 0), (u8)(g_role == 1 && g_gating ? 1 : 0), 0, 0 };   /* pad = my scripts are frozen */
+    sendto(g_sock, (const char *)&pk, sizeof(pk), 0, &g_peer, sizeof(g_peer));
+}
 typedef struct { u32 magic, epoch, id; } pkt_tx;
 void __attribute__((cdecl)) tx_host(u32 id) {
     if (g_sock == 0xFFFFFFFFu) return;
@@ -4939,6 +5169,9 @@ static void car_tick(u32 mission, u32 me) {
         u32 pin = g_peer_incar + (now - g_peer_car_t), myseat = rdf(me + 0xAC);
         if (g_peer_seat != 0) ride = myseat != 0;
         else if (myseat != 0) ride = 1;
+        /* 0.175: both at the wheel because the mission put us there (I got in within 15 s of my scene start): the host
+           drives. 0.174: the client loaded faster, "longer in the car" made the host ride */
+        else if (g_scene_t && in_since - g_scene_t < 15000) ride = g_role == 1;
         else ride = pin > my_in + 300 ? 1 : (my_in > pin + 300 ? 0 : g_role == 1);
     } else if (car && rc_fresh(car, now) && g_send_car != car) ride = 1;
     /* 0.81: a passenger (seat != 0) never takes over the car's stream, even when the driver gets out: the car is just parked
@@ -4964,7 +5197,8 @@ static void car_tick(u32 mission, u32 me) {
         if (g_passenger && car && ride && car != reseated_car && rdf(me + 0xAC) == 0) {
             u32 b = rdf(car + 0x21CC), e = rdf(car + 0x21D0), n = b && e > b ? (e - b) / 0xA0 : 0;
             if (n > 1 && rdf(b + 0x10) == me) {
-                for (u32 k = 1; k < n; k++) if (*(u8 *)(b + k * 0xA0 + 0xC) && !rdf(b + k * 0xA0 + 0x10)) {
+                /* 0.172: rear right (3) first, then rear left, then the front passenger seat (taxi mission start) */
+                for (u32 kk = n - 1; kk >= 1; kk--) { u32 k = kk; if (!(*(u8 *)(b + k * 0xA0 + 0xC) && !rdf(b + k * 0xA0 + 0x10))) continue;
                     ((void(THISCALL *)(u32, u32, u32, u32))0x0041D810u)(car, 0, 0, 0);
                     ((void(THISCALL *)(u32, u32, u32, u32))0x0041D810u)(car, me, k, 0);
                     *(u32 *)(me + 0xAC) = k;
@@ -5619,6 +5853,533 @@ static void install_hit_hook(void) {
     put("hit hook: type-27 Hit (vtable 0x625090 +0x7C) hooked\r\n");
 }
 
+/* ---- 0.158: lobby ----
+   A small window of our own on top of the game (its own thread, like the "Waiting for host" overlay): "Host" or "Join".
+   The role is no longer the launch order: the choice binds the port (host base, client base+1, 127.0.0.1 for now) and
+   installs the role's own hooks (host: player hooks, arrest, crime text; client: no chase cars). Both send "MLB1" hellos;
+   when the host picks New Game in the main menu (modal 0x5EBA40 from 0x5BEE7F, result 0x12) it tells the client, whose
+   own main menu then ends with the same result (written into the modal result 0x6BD8A8, as the game-over menu does), so
+   both start the new game together; the intro cutscene then starts together and is skipped together (0.155..0.157). */
+typedef struct { u32 magic, kind, role, flags; char name[24]; } pkt_lb;   /* 0.161: + player name */   /* kind 1 hello, 2 start new game */
+static volatile u32 g_lb_peer_t, g_lb_peer_role = 9, g_lb_start_pending, g_lb_done, g_lb_bindfail, g_lb_host_loaded;
+static char g_lb_name[24] = "Player", g_lb_ip[24] = "127.0.0.1", g_lb_port[8] = "27801", g_peer_name[24];
+static HANDLE g_lb_wnd, g_lb_status, g_lb_bhost, g_lb_bjoin;
+static void client_role_patches(void) {
+    u8 *p = (u8 *)0x004B8940u; u32 old;   /* 0.126: the police's chase-car maker off on the client */
+    if (p[0] == 0x6A && p[1] == 0xFF && VirtualProtect(p, 3, 0x40, &old)) {
+        p[0] = 0xC2; p[1] = 0x10; p[2] = 0x00; VirtualProtect(p, 3, old, &old); FlushInstructionCache(GetCurrentProcess(), p, 3);
+        put("police: client chase cars off (0x4B8940 -> ret 0x10)\r\n");
+    } else put("police: 0x4B8940 unexpected bytes\r\n");
+}
+static int g_role_fixed = -1;   /* 0.167: the role's game hooks stay once installed: the other role needs a restart */
+static int role_commit(int role, const char *why) {
+    if (g_role >= 0 || role < 0 || role > 1) return g_role == role;
+    if (g_role_fixed >= 0 && g_role_fixed != role) { put("LOBBY: the other role needs a game restart\r\n"); return 0; }
+    g_role = role;
+    net_init();
+    if (g_sock == 0xFFFFFFFFu) { put("LOBBY: port taken, "); put(role == 0 ? "there is a host here already" : "there is a client here already"); put("\r\n"); g_role = -1; g_lb_bindfail = 1; return 0; }
+    g_net_started = 1;
+    put("LOBBY: I am the "); put(role == 0 ? "host" : "client"); put(" ("); put(why); put(")\r\n");
+    if (g_role_fixed < 0) {
+        g_role_fixed = role;
+        if (role == 0) { install_player_hooks(); install_ar_hooks(); install_tx_hooks(); }
+        else client_role_patches();
+    }
+    flush();
+    return 1;
+}
+static void lb_send(u32 kind) {
+    if (g_sock == 0xFFFFFFFFu || g_role < 0) return;
+    if (!g_peer.port) return;   /* host: no client yet */
+    pkt_lb pk = { LB_MAGIC, kind, (u32)g_role, (u32)(g_menu_open ? 1 : 0), {0} };
+    for (int k = 0; k < 23 && g_lb_name[k]; k++) pk.name[k] = g_lb_name[k];
+    sendto(g_sock, (const char *)&pk, sizeof(pk), 0, &g_peer, sizeof(g_peer));
+}
+static void lb_recv(void *buf, int len, void *fromp) {
+    if (len != (int)sizeof(pkt_lb)) return;
+    pkt_lb *pk = (pkt_lb *)buf;
+    sockaddr_in *from = (sockaddr_in *)fromp;
+    if (g_role == 0 && g_lobby_on && from && pk->role == 1 && (g_peer.addr != from->addr || g_peer.port != from->port)) {
+        g_peer = *from;
+        put("LOBBY: a client joined from "); putn(from->addr & 255); put("."); putn((from->addr >> 8) & 255); put("."); putn((from->addr >> 16) & 255); put("."); putn(from->addr >> 24);
+        put(":"); putn(((from->port & 255) << 8) | (from->port >> 8)); put("\r\n");
+    }
+    { int k = 0; for (; k < 23 && pk->name[k]; k++) g_peer_name[k] = pk->name[k]; g_peer_name[k] = 0; }
+    if (g_lb_peer_role != pk->role) { put("LOBBY: the other player is the "); put(pk->role == 0 ? "host" : "client"); put("\r\n"); }
+    g_lb_peer_t = GetTickCount(); g_lb_peer_role = pk->role;
+    if (pk->kind == 3 && g_role == 1 && !g_lb_host_loaded) { g_lb_host_loaded = 1; put("LOBBY: the host is loading a save\r\n"); }
+    if (pk->kind == 2 && g_role == 1 && !g_lb_done && !g_lb_start_pending) { g_lb_start_pending = 1; put("LOBBY: the host started a new game\r\n"); }
+}
+/* 0.159 diagnostic: the main menu's items (menus come from tables\menu\<name>.mnu in the DTA archives; the menu
+   object keeps its items at +0x14..+0x18, item +4 = id (the result), +8 = flags 0x20 shown, 0x10 selectable) */
+static void menu_dump(u32 obj) {
+    static u32 done, tried; if (done >= 3 || tried >= 3) return;
+    tried++;
+    if (!okp(obj, 0x30)) { put("MENUDUMP obj "); putx(obj); put(" not readable\r\n"); return; }
+    u32 b = rdf(obj + 0x14), e = rdf(obj + 0x18);
+    put("MENUDUMP head:"); for (int k = 0; k < 0x30; k += 4) { put(" "); putx(rdf(obj + k)); } put("\r\n");
+    if (!b || e < b || (e - b) / 4 > 200) return;
+    done++;
+    put("MENUDUMP obj "); putx(obj); put(" vt "); putx(rdf(obj)); put(" items "); putn((e - b) / 4); put("\r\n");
+    for (u32 a = b; a < e; a += 4) {
+        u32 it = rdf(a); if (!okp(it, 0x80)) continue;
+        put("  item "); putx(it); put(" vt "); putx(rdf(it)); put(" :");
+        for (int k = 0; k < 0x80; k += 4) { put(" "); putx(rdf(it + k)); }
+        put("\r\n");
+    }
+    flush();
+}
+/* ---- 0.161: the lobby inside the game's own main menu ----
+   Main menu class vtable 0x625EB8: slot 1 (0x5E0690) runs once its items are loaded, slot 9 (0x5E06E0, thiscall(menu,
+   item id) ret 4) runs when an item is chosen (0xF1B97 New Game -> closes the menu with 0x12 via 0x5EAE40(menu, -1, r)).
+   Items are 0x40-byte objects in the vector menu+0x14..+0x1C: +4 id, +8 flags (0x20 shown, 0x10 selectable, bit 15
+   enabled, bit 31 selected), +0x10 the text (UTF-16, from the text table), +0x14/+0x18 x/y, +0x1C/+0x20 w/h, +0x24/+0x28
+   drawn x/y, +0x2C parent, +0x34..+0x3C children. We copy the New Game item for "Host Game", "Join Game" and six lobby
+   lines, and switch pages by showing / hiding items. Text input: WM_CHAR from the game window while a field is open. */
+#define MM_VT 0x00625EB8u
+#define MM_NEWGAME 0x000F1B97u
+#define MM_LOADGAME 0x000F1B98u
+#define MM_ID_COOP 0x00077A01u
+#define MM_ID_SLOT 0x00077A10u
+#define MM_SLOTS 6
+/* 0.165: one "Host/Join Game" line under Quit; pages reuse the menu's own lines (id + text swapped):
+   coop (Host Game, Join Game, Back) -> host (name, port, Create server, Back) -> host lobby (status, New Game,
+   Load Game, Back); join (name, IP, port, Join, Back) -> join lobby (status, status, Load Game, Back).
+   Typing: the keyboard is polled (GetAsyncKeyState, only while our window is the foreground one) from the lobby
+   thread; the field is the selected line (item flag bit 31) or the one opened with Enter. 0.161-0.164 waited for
+   WM_CHAR, which the game window never gets. */
+enum { PG_MAIN, PG_COOP, PG_HOST, PG_HOSTLOBBY, PG_JOIN, PG_JOINLOBBY };
+static volatile u32 g_mm;
+static u32 g_mm_coopit;
+static u32 g_mm_col[64], g_mm_colid[64], g_mm_coltx[64], g_mm_colfl[64], g_mm_ncol;
+static char g_mm_empty[2];
+static char g_mm_txt[MM_SLOTS + 1][72];
+static volatile int g_page;
+static u32 g_join_t;
+static char *volatile g_edit;
+static int g_mm_ini_read;
+static float fx(u32 a) { return *(float *)a; }
+static void sx_(u32 a, float v) { *(float *)a = v; }
+static u32 game_new(u32 n) { return ((u32(*)(u32))0x006106FCu)(n); }
+static void game_free(u32 p) { ((void(*)(u32))0x0060FCF6u)(p); }
+static void vec_insert(u32 v, u32 idx, u32 val) {
+    u32 *b = (u32 *)rdf(v), *e = (u32 *)rdf(v + 4), *c = (u32 *)rdf(v + 8);
+    u32 n = b ? (u32)(e - b) : 0; if (idx > n) idx = n;
+    if (!b || e >= c) {
+        u32 cap = n * 2 + 8, *nb = (u32 *)game_new(cap * 4);
+        if (!nb) return;
+        for (u32 k = 0; k < n; k++) nb[k] = b[k];
+        if (b) game_free((u32)b);
+        b = nb; *(u32 *)v = (u32)nb; *(u32 *)(v + 8) = (u32)(nb + cap);
+    }
+    for (u32 k = n; k > idx; k--) b[k] = b[k - 1];
+    b[idx] = val; *(u32 *)(v + 4) = (u32)(b + n + 1);
+}
+/* builds aside, then copies back to front: the game thread draws these strings while the lobby thread rewrites them */
+static void mm_wset(char *w, const char *a, const char *b, const char *c) {
+    char t[72]; int n = 0;
+    for (const char *p = a; p && *p && n < 70; p++) t[n++] = *p;
+    for (const char *p = b; p && *p && n < 70; p++) t[n++] = *p;
+    for (const char *p = c; p && *p && n < 70; p++) t[n++] = *p;
+    t[n] = 0;
+    int same_ = 1; for (int k = 0; k <= n; k++) if (w[k] != t[k]) { same_ = 0; break; }
+    if (same_) return;
+    for (int k = n; k >= 0; k--) w[k] = t[k];
+}
+static u32 mm_clone(u32 src, u32 id, char *txt) {
+    u32 it = game_new(0x40);
+    if (!it) return 0;
+    for (int k = 0; k < 0x40; k += 4) *(u32 *)(it + k) = rdf(src + k);
+    *(u32 *)(it + 4) = id; *(u32 *)(it + 8) = rdf(src + 8) & 0x7FFFFFFFu;
+    *(u32 *)(it + 0x10) = (u32)txt;
+    *(u32 *)(it + 0x34) = 0; *(u32 *)(it + 0x38) = 0; *(u32 *)(it + 0x3C) = 0;
+    u32 par = rdf(src + 0x2C);
+    if (par && okp(par, 0x40)) vec_insert(par + 0x34, 0xFFFF, it);
+    return it;
+}
+static int mm_peer(void) { return g_lb_peer_t && GetTickCount() - g_lb_peer_t < 3000; }
+/* the text field of line k on this page: 0 none; kind 0 any text, 1 digits, 2 digits and dots */
+static char *mm_field(int pg, int k, int *max, int *kind) {
+    if ((pg == PG_HOST || pg == PG_JOIN) && k == 0) { *max = 16; *kind = 0; return g_lb_name; }
+    if (pg == PG_HOST && k == 1) { *max = 5; *kind = 1; return g_lb_port; }
+    if (pg == PG_JOIN && k == 1) { *max = 15; *kind = 2; return g_lb_ip; }
+    if (pg == PG_JOIN && k == 2) { *max = 5; *kind = 1; return g_lb_port; }
+    return 0;
+}
+static char *mm_active(int *max, int *kind) {
+    int pg = g_page;
+    if (!g_mm || (pg != PG_HOST && pg != PG_JOIN)) return 0;
+    for (u32 i = 0; i < g_mm_ncol && i < MM_SLOTS; i++)
+        if (rdf(g_mm_col[i] + 8) & 0x80000000u) { char *f = mm_field(pg, (int)i, max, kind); if (f) return f; }
+    char *e = g_edit;
+    for (int k = 0; e && k < MM_SLOTS; k++) if (mm_field(pg, k, max, kind) == e) return e;
+    return 0;
+}
+static const char *mm_cur(char *f) { int a, b; return mm_active(&a, &b) == f ? "_" : ""; }
+static int mm_label(int k, char *w) {   /* returns 1 if the line can be chosen; empty text: no line */
+    static char ipport[48];
+    switch (g_page) {
+    case PG_COOP:
+        if (k == 0) mm_wset(w, g_role_fixed == 1 ? "Host (restart game)" : "Host Game", 0, 0);
+        else if (k == 1) mm_wset(w, g_role_fixed == 0 ? "Join (restart game)" : "Join Game", 0, 0);
+        else if (k == 2) mm_wset(w, "Back", 0, 0);
+        else mm_wset(w, 0, 0, 0);
+        return 1;
+    case PG_HOST:
+        if (k == 0) mm_wset(w, "Name: ", g_lb_name, mm_cur(g_lb_name));
+        else if (k == 1) mm_wset(w, "Port: ", g_lb_port, mm_cur(g_lb_port));
+        else if (k == 2) mm_wset(w, g_lb_bindfail ? "Port in use!" : "Create server", 0, 0);
+        else if (k == 3) mm_wset(w, "Back", 0, 0);
+        else mm_wset(w, 0, 0, 0);
+        return 1;
+    case PG_HOSTLOBBY:
+        if (k == 0) { if (mm_peer()) mm_wset(w, g_peer_name[0] ? g_peer_name : "Player", " joined", 0); else mm_wset(w, "Waiting for player", 0, 0); return 0; }
+        if (k == 1) mm_wset(w, "New Game", 0, 0);
+        else if (k == 2) mm_wset(w, "Load Game", 0, 0);
+        else if (k == 3) mm_wset(w, "Back", 0, 0);
+        else mm_wset(w, 0, 0, 0);
+        return 1;
+    case PG_JOIN:
+        if (k == 0) mm_wset(w, "Name: ", g_lb_name, mm_cur(g_lb_name));
+        else if (k == 1) mm_wset(w, "IP: ", g_lb_ip, mm_cur(g_lb_ip));
+        else if (k == 2) mm_wset(w, "Port: ", g_lb_port, mm_cur(g_lb_port));
+        else if (k == 3) mm_wset(w, "Join", 0, 0);
+        else if (k == 4) mm_wset(w, "Back", 0, 0);
+        else mm_wset(w, 0, 0, 0);
+        return 1;
+    case PG_JOINLOBBY:   /* 0.167: no Load Game here: the client only waits for the host */
+        if (k == 0) {
+            (void)ipport;
+            if (mm_peer()) mm_wset(w, "Host: ", g_peer_name[0] ? g_peer_name : "connected", 0);
+            else mm_wset(w, GetTickCount() - g_join_t > 5000 ? "No server found" : "Connecting...", 0, 0);
+            return 0;
+        }
+        if (k == 1) { mm_wset(w, !mm_peer() ? (GetTickCount() - g_join_t > 5000 ? "Check IP and port" : "") : g_lb_host_loaded ? "Host is loading a save" : "Waiting for host", 0, 0); return 0; }
+        if (k == 2) mm_wset(w, "Back", 0, 0);
+        else mm_wset(w, 0, 0, 0);
+        return 1;
+    }
+    return 0;
+}
+static void mm_setflag(u32 it, u32 bit, int on);
+static void mm_refresh(void) {
+    if (g_page == PG_MAIN || !g_mm) return;
+    for (int k = 0; k < MM_SLOTS; k++) { mm_label(k, g_mm_txt[k]); if ((u32)k < g_mm_ncol) mm_setflag(g_mm_col[k], 0x10, g_mm_txt[k][0] != 0); }
+}
+static void mm_setflag(u32 it, u32 bit, int on) { if (!it) return; u32 f = rdf(it + 8); *(u32 *)(it + 8) = on ? (f | bit) : (f & ~bit); }
+static void mm_page(int pg, int select) {
+    u32 m = g_mm; g_page = pg; g_edit = 0;
+    if (!m) return;
+    u32 first = 0;
+    for (u32 i = 0; i < g_mm_ncol; i++) {
+        u32 it = g_mm_col[i];
+        if (pg == PG_MAIN) { *(u32 *)(it + 4) = g_mm_colid[i]; *(u32 *)(it + 0x10) = g_mm_coltx[i]; *(u32 *)(it + 8) = (rdf(it + 8) & 0x80000000u) | (g_mm_colfl[i] & 0x7FFFFFFFu); continue; }
+        int sel = 0;
+        if (i < MM_SLOTS) sel = mm_label((int)i, g_mm_txt[i]);
+        int on = i < MM_SLOTS && g_mm_txt[i][0];
+        *(u32 *)(it + 4) = MM_ID_SLOT + i;
+        *(u32 *)(it + 0x10) = i < MM_SLOTS ? (u32)g_mm_txt[i] : (u32)g_mm_empty;
+        mm_setflag(it, 0x10, on);   /* 0.168: a line without 0x10 is not drawn (0.167: the join lobby's status lines vanished) */
+        if (on && sel && !first) first = MM_ID_SLOT + i;
+    }
+    *(u32 *)(g_mm_coopit + 0x10) = pg == PG_MAIN ? (u32)g_mm_txt[MM_SLOTS] : (u32)g_mm_empty;
+    mm_setflag(g_mm_coopit, 0x10, pg == PG_MAIN);
+    if (select) ((void(THISCALL *)(u32, u32))0x005EB210u)(m, pg == PG_MAIN ? MM_ID_COOP : first);
+    put("LOBBY: menu page "); putn((u32)pg); put("\r\n");
+}
+/* lobby thread, every 30 ms */
+static void mm_keys_tick(void) {
+    static u8 was[256];
+    int max = 0, kind = 0;
+    char *f = mm_active(&max, &kind);
+    int fg = g_game_hwnd && GetForegroundWindow() == g_game_hwnd;
+    int shift = fg && (GetAsyncKeyState(0x10) & 0x8000);
+    for (int vk = 8; vk < 0xC0; vk++) {
+        int ok = vk == 8 || vk == 0x20 || (vk >= 0x30 && vk <= 0x39) || (vk >= 0x41 && vk <= 0x5A) || (vk >= 0x60 && vk <= 0x69) || vk == 0x6E || vk == 0xBD || vk == 0xBE;
+        if (!ok) continue;
+        int down = fg && (GetAsyncKeyState(vk) & 0x8000) ? 1 : 0;
+        int hit = down && !was[vk];
+        was[vk] = (u8)down;
+        if (!hit || !f) continue;
+        int n = 0; while (f[n]) n++;
+        if (vk == 8) { if (n) f[n - 1] = 0; continue; }
+        char c = 0;
+        if (vk >= 0x30 && vk <= 0x39) c = shift ? 0 : (char)vk;
+        else if (vk >= 0x60 && vk <= 0x69) c = (char)('0' + vk - 0x60);
+        else if (vk >= 0x41 && vk <= 0x5A) c = (char)(shift ? vk : vk + 32);
+        else if (vk == 0x20) c = ' ';
+        else if (vk == 0xBD) c = shift ? '_' : '-';
+        else if (vk == 0xBE || vk == 0x6E) c = '.';
+        if (!c || n >= max) continue;
+        if (kind >= 1 && !((c >= '0' && c <= '9') || (kind == 2 && c == '.'))) continue;
+        if (kind == 0 && c == ' ') continue;   /* names: letters, digits, - _ . (as in SA:COOP) */
+        f[n] = c; f[n + 1] = 0;
+    }
+}
+static int mm_parse_port(void) { int v = 0; for (const char *p = g_lb_port; *p; p++) v = v * 10 + (*p - '0'); return v > 0 && v < 65536 ? v : 0; }
+static u32 mm_parse_ip(void) {
+    u32 a = 0; int part = 0, v = -1;
+    for (const char *p = g_lb_ip;; p++) {
+        if (*p >= '0' && *p <= '9') { v = (v < 0 ? 0 : v) * 10 + (*p - '0'); if (v > 255) return 0; }
+        else if (*p == '.' || !*p) { if (v < 0 || part > 3) return 0; a |= (u32)v << (8 * part); part++; v = -1; if (!*p) break; }
+        else return 0;
+    }
+    return part == 4 ? a : 0;
+}
+static void mm_save_ini(void) {
+    WritePrivateProfileStringA("coop", "name", g_lb_name, g_ini);
+    WritePrivateProfileStringA("coop", "join_ip", g_lb_ip, g_ini);
+    WritePrivateProfileStringA("coop", "lobby_port", g_lb_port, g_ini);
+}
+static void mm_toggle(char *f) { g_edit = g_edit == f ? 0 : f; }
+static void mm_load(u32 menu) {   /* the game's own Load Game */
+    put("LOBBY: Load Game from the lobby\r\n");
+    if (g_role == 0) for (int i = 0; i < 5; i++) lb_send(3);
+    mm_page(PG_MAIN, 0);
+    ((u32(THISCALL *)(u32, u32))0x005E06E0u)(menu, MM_LOADGAME);
+}
+static void mm_leave(int pg) {
+    if (g_sock != 0xFFFFFFFFu) { closesocket(g_sock); g_sock = 0xFFFFFFFFu; }
+    g_role = -1; g_net_started = 0; g_lb_peer_t = 0; g_lb_peer_role = 9; g_peer_name[0] = 0; g_lb_host_loaded = 0;
+    g_peer.port = 0; g_peer.addr = 0;
+    put("LOBBY: left the lobby\r\n");
+    mm_page(pg, 1);
+}
+static int mm_activate(u32 menu, u32 id) {
+    if (id == MM_ID_COOP) { mm_page(g_role == 0 ? PG_HOSTLOBBY : g_role == 1 ? PG_JOINLOBBY : PG_COOP, 1); return 1; }
+    if (g_page == PG_MAIN || id < MM_ID_SLOT || id >= MM_ID_SLOT + 64) return 0;
+    int k = (int)(id - MM_ID_SLOT);
+    switch (g_page) {
+    case PG_COOP:
+        if (k == 0 && g_role_fixed != 1) mm_page(PG_HOST, 1); else if (k == 1 && g_role_fixed != 0) mm_page(PG_JOIN, 1); else if (k == 2) mm_page(PG_MAIN, 1);
+        return 1;
+    case PG_HOST:
+        if (k == 0) mm_toggle(g_lb_name);
+        else if (k == 1) mm_toggle(g_lb_port);
+        else if (k == 2) {
+            int port = mm_parse_port(); g_edit = 0;
+            if (!port || !g_lb_name[0] || !g_lb_name[1]) return 1;
+            mm_save_ini(); g_net_port = (u32)port; g_lb_bindfail = 0;
+            if (role_commit(0, "Host Game in the main menu")) mm_page(PG_HOSTLOBBY, 1);
+        } else if (k == 3) mm_page(PG_COOP, 1);
+        return 1;
+    case PG_HOSTLOBBY:
+        if (k == 1) { put("LOBBY: New Game from the lobby\r\n"); mm_page(PG_MAIN, 0); ((void(THISCALL *)(u32, u32, u32))0x005EAE40u)(menu, 0xFFFFFFFFu, 0x12); }
+        else if (k == 2) mm_load(menu);
+        else if (k == 3) mm_leave(PG_HOST);
+        return 1;
+    case PG_JOIN:
+        if (k == 0) mm_toggle(g_lb_name);
+        else if (k == 1) mm_toggle(g_lb_ip);
+        else if (k == 2) mm_toggle(g_lb_port);
+        else if (k == 3) {
+            int port = mm_parse_port(); u32 ip = mm_parse_ip(); g_edit = 0;
+            if (!port || !ip || !g_lb_name[0] || !g_lb_name[1]) return 1;
+            mm_save_ini(); g_net_port = (u32)port; g_net_ip = ip;
+            g_join_t = GetTickCount();
+            if (role_commit(1, "Join Game in the main menu")) { lb_send(1); mm_page(PG_JOINLOBBY, 1); }
+        } else if (k == 4) mm_page(PG_COOP, 1);
+        return 1;
+    case PG_JOINLOBBY:
+        if (k == 2) mm_leave(PG_JOIN);
+        return 1;
+    }
+    return 1;
+}
+static void mm_add(u32 menu) {
+    static u32 logged;
+    g_mm = 0; g_lb_done = 0;
+    if (!g_mm_ini_read) {
+        g_mm_ini_read = 1;
+        GetPrivateProfileStringA("coop", "name", "Player", g_lb_name, 17, g_ini);
+        GetPrivateProfileStringA("coop", "join_ip", "127.0.0.1", g_lb_ip, 16, g_ini);
+        GetPrivateProfileStringA("coop", "lobby_port", "27801", g_lb_port, 6, g_ini);
+    }
+    u32 b = rdf(menu + 0x14), e = rdf(menu + 0x18);
+    if (!b || e < b || (e - b) / 4 > 60) { put("LOBBY: main menu items not found\r\n"); return; }
+    u32 n = (e - b) / 4, src = 0;
+    for (u32 i = 0; i < n; i++) {
+        u32 it = rdf(b + i * 4); if (!okp(it, 0x40)) continue;
+        if (rdf(it + 4) == MM_NEWGAME) src = it;
+    }
+    if (!src) { put("LOBBY: no New Game item in this menu\r\n"); return; }
+    /* 0.166: only the choices (same class and same parent as New Game). 0.161-0.165 also took the menu window
+       itself (id 1, y 40, its centre close enough): it became "line 2", so every third lobby line was invisible,
+       and when it got selected the whole page vanished */
+    u32 col[64], nc = 0, svt = rdf(src), spar = rdf(src + 0x2C);
+    for (u32 i = 0; i < n && nc < 60; i++) {
+        u32 it = rdf(b + i * 4); if (!okp(it, 0x40)) continue;
+        u32 f = rdf(it + 8);
+        if (rdf(it) == svt && rdf(it + 0x2C) == spar && (f & 0x30) == 0x30) col[nc++] = it;
+    }
+    for (u32 i = 1; i < nc; i++) for (u32 j = i; j > 0 && fx(col[j - 1] + 0x18) > fx(col[j] + 0x18); j--) { u32 t = col[j]; col[j] = col[j - 1]; col[j - 1] = t; }
+    if (nc < MM_SLOTS) { put("LOBBY: too few lines in the main menu\r\n"); return; }
+    mm_wset(g_mm_txt[MM_SLOTS], "Host/Join Game", 0, 0);
+    g_mm_coopit = mm_clone(src, MM_ID_COOP, g_mm_txt[MM_SLOTS]);
+    if (!g_mm_coopit) { put("LOBBY: out of memory\r\n"); return; }
+    float last = fx(col[nc - 1] + 0x18), gap = fx(col[1] + 0x18) - fx(col[0] + 0x18);
+    float hy = last + gap - 2.0f;
+    sx_(g_mm_coopit + 0x18, hy); sx_(g_mm_coopit + 0x28, hy);
+    vec_insert(menu + 0x14, 0xFFFF, g_mm_coopit);
+    g_mm_ncol = 0;
+    for (u32 i = 0; i < nc && i < 64; i++) { u32 it = col[i]; g_mm_col[i] = it; g_mm_colid[i] = rdf(it + 4); g_mm_coltx[i] = rdf(it + 0x10); g_mm_colfl[i] = rdf(it + 8); g_mm_ncol++; }
+    if (logged++ < 2) { put("LOBBY: Host/Join Game added under the last line at y "); putf(hy); put(" ("); putn(nc); put(" lines)\r\n"); }
+    g_mm = menu;
+    mm_page(g_role < 0 ? PG_MAIN : g_role == 0 ? PG_HOSTLOBBY : PG_JOINLOBBY, g_role >= 0);
+}
+static u32 THISCALL mm_build(u32 menu) {
+    u32 r = ((u32(THISCALL *)(u32))0x005E0690u)(menu);
+    mm_add(menu);
+    return r;
+}
+static u32 THISCALL mm_act(u32 menu, u32 id) {
+    if (menu == g_mm && mm_activate(menu, id)) return 0;
+    return ((u32(THISCALL *)(u32, u32))0x005E06E0u)(menu, id);
+}
+static void mm_status_tick(u32 now) {
+    static u32 last;
+    if (!g_mm) return;
+    mm_keys_tick();
+    if (now - last < 90) return;
+    last = now;
+    mm_refresh();
+}
+static int patch32(u32 a, u32 v) {
+    u32 old; if (!VirtualProtect((void *)a, 4, 0x40, &old)) return 0;
+    *(u32 *)a = v; VirtualProtect((void *)a, 4, old, &old); return 1;
+}
+static void install_mm_hooks(void) {
+    if (!g_lobby_on) return;
+    if (rdf(MM_VT + 4) == 0x005E0690u && rdf(MM_VT + 0x24) == 0x005E06E0u && patch32(MM_VT + 4, (u32)mm_build) && patch32(MM_VT + 0x24, (u32)mm_act))
+        put("LOBBY: main menu hooks installed\r\n");
+    else put("LOBBY: main menu hooks NOT installed (vtable)\r\n");
+}
+static void lobby_menu_result(u32 r) {
+    if (g_menu_caller == 0x005BEE7Fu) { g_mm = 0; g_edit = 0; }
+    if (g_role == 0 && g_menu_caller == 0x005BEE7Fu && r == 0x12 && !g_lb_done) {
+        g_lb_done = 1;
+        for (int i = 0; i < 5; i++) lb_send(2);
+        put("LOBBY: I started a new game -> the client starts it too\r\n");
+    }
+}
+static long WINAPI lb_proc(HANDLE h, u32 msg, u32 wp, long lp) {
+    if (msg == 0x0111 /* WM_COMMAND */) {
+        u32 id = wp & 0xFFFF;
+        if (id == 1 || id == 2) {
+            g_lb_bindfail = 0;
+            if (role_commit(id == 1 ? 0 : 1, "lobby button")) { EnableWindow(g_lb_bhost, 0); EnableWindow(g_lb_bjoin, 0); }
+        }
+        return 0;
+    }
+    if (msg == 0x0010 /* WM_CLOSE */) { ShowWindow(h, 0); return 0; }
+    return DefWindowProcA(h, msg, wp, lp);
+}
+static u32 WINAPI lobby_thread(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 600 && !g_game_hwnd; i++) Sleep(100);
+    if (1) {   /* 0.159: no window: only the menu-time network and the New Game hand-over (0.161: for ever; the lobby is in the main menu) */
+        u32 lastsend = 0;
+        for (;;) {
+            u32 now = GetTickCount();
+            if (g_role >= 0 && !g_net_started) { g_net_started = 1; net_init(); }
+            if (g_sock != 0xFFFFFFFFu && g_role >= 0 && now - g_net_rx_t > 1000) {
+                u8 buf[64];
+                for (int k = 0; k < 32; k++) {
+                    sockaddr_in from; int fl = sizeof(from);
+                    int n = recvfrom(g_sock, buf, sizeof(buf), 0, &from, &fl);
+                    if (n <= 0) break;
+                    if (n == (int)sizeof(pkt_lb) && *(u32 *)buf == LB_MAGIC) lb_recv(buf, n, &from);
+                    else if (n == (int)sizeof(pkt_cs) && *(u32 *)buf == CS_MAGIC) cs_recv(buf, n);
+                }
+            }
+            if (g_role >= 0 && now - lastsend > 500) { lastsend = now; lb_send(1); }
+            if (g_role == 1 && g_lb_start_pending && g_menu_open && g_menu_caller == 0x005BEE7Fu) {
+                g_lb_start_pending = 0; g_lb_done = 1;
+                *(volatile u32 *)0x006BD8A8u = 0x12;
+                put("LOBBY: my main menu -> New Game (with the host)\r\n"); flush();
+            }
+            mm_status_tick(now);
+            Sleep(30);
+        }
+        return 0;
+    }
+    WNDCLASSA_ wc = {0, (void *)lb_proc, 0, 0, 0, 0, 0, (HANDLE)(16 /* COLOR_BTNFACE + 1 */), 0, "coop_lobby"};
+    RegisterClassA(&wc);
+    RECT_ r = {0, 0, 0, 0}; if (g_game_hwnd) GetWindowRect(g_game_hwnd, &r);
+    g_lb_wnd = CreateWindowExA(0x00000008 /* TOPMOST */ | 0x00000080 /* TOOLWINDOW */, "coop_lobby", "Mafia Co-op lobby",
+                               0x00C00000 /* WS_CAPTION */ | 0x00080000 /* WS_SYSMENU */, r.l + 20, r.t + 40, 330, 150, 0, 0, 0, 0);
+    if (!g_lb_wnd) { put("LOBBY: window FAILED\r\n"); return 0; }
+    g_lb_bhost = CreateWindowExA(0, "BUTTON", "Host ol", 0x50000000, 12, 10, 140, 30, g_lb_wnd, (HANDLE)1, 0, 0);
+    g_lb_bjoin = CreateWindowExA(0, "BUTTON", "Katil", 0x50000000, 166, 10, 140, 30, g_lb_wnd, (HANDLE)2, 0, 0);
+    g_lb_status = CreateWindowExA(0, "STATIC", "Host ol ya da Katil sec.", 0x50000000, 12, 50, 300, 54, g_lb_wnd, (HANDLE)3, 0, 0);
+    ShowWindow(g_lb_wnd, 4 /* SW_SHOWNOACTIVATE */);
+    put("LOBBY: window shown\r\n"); flush();
+    static char last[128]; u32 lastsend = 0, gone_t = 0;
+    for (;;) {
+        MSG_ msg;
+        while (PeekMessageA(&msg, 0, 0, 0, 1)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+        u32 now = GetTickCount();
+        /* in the menu the game thread runs almost no scripts (no net_tick): read the socket here until the game ticks */
+        if (g_sock != 0xFFFFFFFFu && g_role >= 0 && now - g_net_rx_t > 1000) {
+            u8 buf[64];
+            for (int k = 0; k < 32; k++) {
+                sockaddr_in from; int fl = sizeof(from);
+                int n = recvfrom(g_sock, buf, sizeof(buf), 0, &from, &fl);
+                if (n <= 0) break;
+                if (n == (int)sizeof(pkt_lb) && *(u32 *)buf == LB_MAGIC) lb_recv(buf, n, &from);
+                    else if (n == (int)sizeof(pkt_cs) && *(u32 *)buf == CS_MAGIC) cs_recv(buf, n);
+            }
+        }
+        if (g_role >= 0 && now - lastsend > 500) { lastsend = now; lb_send(1); }
+        if (g_role == 1 && g_lb_start_pending && g_menu_open && g_menu_caller == 0x005BEE7Fu) {
+            g_lb_start_pending = 0; g_lb_done = 1;
+            *(volatile u32 *)0x006BD8A8u = 0x12;
+            put("LOBBY: my main menu -> New Game (with the host)\r\n"); flush();
+        }
+        int peer = g_lb_peer_t && now - g_lb_peer_t < 2000;
+        const char *t;
+        if (g_lb_bindfail) t = "Bu bilgisayarda bu rol zaten var. Digerini sec.";
+        else if (g_role < 0) t = "Host ol ya da Katil sec.";
+        else if (g_role == 0) t = g_lb_done ? "Oyun basladi." : peer ? "Oyuncu baglandi. New Game'e basabilirsin." : "Host oldun. Oyuncu bekleniyor...";
+        else t = g_lb_done ? "Oyun basliyor..." : peer ? "Hosta baglandin. Host New Game'e basinca oyun kendiligindan baslayacak." : "Hosta baglaniliyor...";
+        int same = 1; for (int k = 0; k < 127; k++) { if (last[k] != t[k]) { same = 0; break; } if (!t[k]) break; }
+        if (!same) { int k = 0; for (; k < 127 && t[k]; k++) last[k] = t[k]; last[k] = 0; SetWindowTextA(g_lb_status, t); }
+        /* in a mission for a while: the lobby goes away */
+        if (g_role >= 0 && g_tick_t && now - g_tick_t < 500 && player_pos()) { if (!gone_t) gone_t = now; else if (now - gone_t > 3000) break; }
+        else gone_t = 0;
+        Sleep(20);
+    }
+    DestroyWindow(g_lb_wnd); g_lb_wnd = 0;
+    put("LOBBY: window closed (in the game)\r\n"); flush();
+    for (;;) { MSG_ msg; while (PeekMessageA(&msg, 0, 0, 0, 1)) { TranslateMessage(&msg); DispatchMessageA(&msg); } Sleep(200); }
+    return 0;
+}
+/* 0.174: crash report. A vectored handler sees every exception first; only those raised in Game.exe or in this module are
+   logged (IsBadReadPtr's own faults are inside kernel32 and are skipped), at most 6, then the game goes on as before. */
+static u32 g_mod_lo, g_mod_hi;
+static long WINAPI crash_veh(void *ep) {
+    static volatile u32 n;
+    u32 *er = *(u32 **)ep, *ctx = ((u32 **)ep)[1];
+    u32 code = er[0], eip = (u32)er[3];
+    int ours = eip >= g_mod_lo && eip < g_mod_hi, game = eip >= 0x00401000u && eip < 0x00700000u;
+    if (!(code == 0xC0000005u || code == 0xC000001Du || code == 0xC0000094u || code == 0xC00000FDu) || !(ours || game) || n >= 6) return 0;
+    n++;
+    put("CRASH: code "); putx(code); put(" at "); putx(eip); put(ours ? " (coop_probe +" : " (Game.exe)"); if (ours) { putx(eip - g_mod_lo); put(")"); }
+    if (code == 0xC0000005u) { put(er[5] ? " writing " : " reading "); putx(er[6]); }
+    /* CONTEXT (x86): +0x9C edi, +0xA0 esi, +0xA4 ebx, +0xA8 edx, +0xAC ecx, +0xB0 eax, +0xB4 ebp, +0xC4 esp */
+    put("\r\n  eax "); putx(ctx[0xB0 / 4]); put(" ebx "); putx(ctx[0xA4 / 4]); put(" ecx "); putx(ctx[0xAC / 4]); put(" edx "); putx(ctx[0xA8 / 4]);
+    put(" esi "); putx(ctx[0xA0 / 4]); put(" edi "); putx(ctx[0x9C / 4]); put(" ebp "); putx(ctx[0xB4 / 4]); put(" esp "); putx(ctx[0xC4 / 4]);
+    put("\r\n  stack code addresses:");
+    u32 sp = ctx[0xC4 / 4], shown = 0;
+    for (u32 k = 0; k < 256 && shown < 16; k++) {
+        u32 a = sp + k * 4; if (IsBadReadPtr((void *)a, 4)) break;
+        u32 v = *(u32 *)a;
+        if ((v >= 0x00401000u && v < 0x00620000u) || (v >= g_mod_lo && v < g_mod_hi)) { put(" "); putx(v); if (v >= g_mod_lo && v < g_mod_hi) { put("(+"); putx(v - g_mod_lo); put(")"); } shown++; }
+    }
+    put("\r\n  last: version 0.176, role "); putn((u32)g_role); put(", t="); putn(GetTickCount() - g_t0); put("\r\n");
+    flush();
+    return 0;
+}
 static void start(HANDLE self) {
     char path[300];
     u32 n = GetModuleFileNameA(self, path, sizeof(path) - 20);
@@ -5635,10 +6396,12 @@ static void start(HANDLE self) {
     /* GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL */
     g_log = CreateFileA(path, 0x40000000u, 1, 0, 2, 0x80, 0);
     g_t0 = g_lastflush = g_lastsummary = GetTickCount();
+    {   u32 b = (u32)self, pe = b + rdf(b + 0x3C); g_mod_lo = b; g_mod_hi = b + rdf(pe + 0x50);
+        AddVectoredExceptionHandler(1, crash_veh); }
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    put("coop_probe 0.154 pid="); putn(GetCurrentProcessId());
+    put("coop_probe 0.176 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);
@@ -5692,8 +6455,12 @@ static void start(HANDLE self) {
     g_npc_budget = cfg("npc_budget", 40);
     g_npc_freeze = cfg("npc_freeze", 1);
     slot_init();
-    g_role = cfg("role", -1); if (g_role < 0 || g_role > 1) g_role = g_slot;
-    put("role "); put(g_role == 0 ? "host" : "client"); put(" gate="); putn((u32)g_gate_cfg); put("\r\n");
+    g_lobby_on = cfg("lobby", 1);   /* 0.161: the lobby is in the main menu (Host Game / Join Game) */   /* 0.159: the window could not be clicked (the game holds the mouse); off, the role is the launch order again */
+    if (g_lobby_on) { g_role = -1; put("role: chosen in the lobby window gate="); putn((u32)g_gate_cfg); put("\r\n"); }
+    else {
+        g_role = cfg("role", -1); if (g_role < 0 || g_role > 1) g_role = g_slot;
+        put("role "); put(g_role == 0 ? "host" : "client"); put(" gate="); putn((u32)g_gate_cfg); put("\r\n");
+    }
     CreateThread(0, 0, window_thread, 0, 0, 0); /* starts after the loader lock is released */
     put("config: log_commands="); putn((u32)g_log_commands); put(" windowed="); putn((u32)g_windowed);
     put(" puppet="); putn((u32)cfg("puppet", 1));
@@ -5713,14 +6480,17 @@ static void start(HANDLE self) {
     int a = detour(BASE_SITE, 8, (void *)stub_base);
     int b = detour(ENEMY_SITE, 9, (void *)stub_enemy);
     install_update_hook(); install_hit_hook(); /* both roles: on the host they handle the proxy (0.30-0.35 had them on the client only) */
-    if (g_role == 0) install_player_hooks();
+    if (!g_lobby_on && g_role == 0) install_player_hooks();
     install_menu_hook();   /* 0.125: the host too (logging; g_block_menu is never set there) */
     install_aa_hook();
     install_cx_hooks();
     install_cxw_hook();
-    install_ar_hooks();
-    install_tx_hooks();
-    if (g_role == 1) {   /* 0.126: the police manager's chase-car maker 0x4B8940 (ret 0x10; fills the caller's list, empty if
+    if (!g_lobby_on) { install_ar_hooks(); install_tx_hooks(); }
+    install_cs_hook();
+    install_mm_hooks();
+    if (!g_lobby_on && g_role == 1) client_role_patches();
+    CreateThread(0, 0, lobby_thread, 0, 0, 0);   /* 0.159: always (net + New Game together); its window only with lobby=1 */
+    if (0) {   /* 0.126: the police manager's chase-car maker 0x4B8940 (ret 0x10; fills the caller's list, empty if
                             it returns at once) off on the client: with the mirrored traffic it converted the same police car
                             again and again (0.125: "Police auto0..9" in 2 s, ~30 cops out of one car) */
         u8 *p = (u8 *)0x004B8940u; u32 old;
@@ -5729,7 +6499,7 @@ static void start(HANDLE self) {
             put("police: client chase cars off (0x4B8940 -> ret 0x10)\r\n");
         } else put("police: 0x4B8940 unexpected bytes\r\n");
     }
-    if (g_role == 1) CreateThread(0, 0, ovl_thread, 0, 0, 0);
+    CreateThread(0, 0, ovl_thread, 0, 0, 0);   /* 0.156: both sides (cutscene wait) */
     install_item_hooks();
     install_car_hook();
     if (g_trf_on) install_cnv_hook();

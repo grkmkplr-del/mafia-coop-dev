@@ -4,12 +4,14 @@
 
 A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays the story as Tommy and runs every mission script. The second player joins the same mission and sees the same world, the same NPCs, cars and police, and can fight, drive and ride along.
 
-**Status:** 🚧 Work in progress, current build **probe 0.147**. Full development history in [CHANGELOG.md](CHANGELOG.md), detailed research log in [NOTES.md](games/mafia-the-city-of-lost-heaven/NOTES.md).
+**Status:** 🚧 Work in progress, current build **probe 0.176**. Full development history in [CHANGELOG.md](CHANGELOG.md), detailed research log in [NOTES.md](games/mafia-the-city-of-lost-heaven/NOTES.md).
 
 ---
 
 ## What the mod does
 
+- **Lobby in the main menu.** "Host/Join Game" line under Quit: the host picks a name and port and creates the server, the other player joins with the host's IP and port. New Game (or Load Game) from the host lobby starts both games together.
+- **Cutscenes together.** A cutscene starts on both sides at the same time and is skipped only when both players press skip.
 - **Two players, one mission.** The host runs the mission scripts; on the client they are gated off and the host's effects (objectives, cutscenes, world state) are replayed.
 - **Players see each other.** Position, rotation and full skeleton animation of the other player (puppet), with the weapon model in hand.
 - **Mission NPCs** are owned by the host and streamed to the client: movement, animation, health, death.
@@ -19,12 +21,14 @@ A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays th
 - **Cars.** Full car state (position, physics, damage, locks, picklock) synced. Either player can drive, the other can **ride as passenger**. Garage cars included.
 - **Traffic.** Host traffic and car paint are mirrored on the client. Stealing a traffic car and pulling the driver out work on both sides.
 - **Pedestrians.** Street pedestrians mirrored with the same skins, states (walking, crouching, lying) and deaths. Client hits on pedestrians reach the host.
-- **Police.** Arrest with shared Retry, police pool and roadblock cops mirrored, client crimes reported to the host's police (in progress).
+- **Police.** The host's police react to the client's crimes and drawn weapons and can arrest the client; handcuff icon and crime text on the client; arrest with shared Retry; police pool and roadblock cops mirrored, also after a Retry.
 - **Mission / story co-op** as a whole: in progress.
 
 ## Limitations (current build)
 
-- **Same PC only.** The two game copies talk over UDP on `127.0.0.1` (ports 27801/27802). Internet play is not built yet.
+- **Tested on one PC only.** Since 0.161 the host listens on `0.0.0.0:<port>` (UDP, default 27801) and the client connects by IP, but every test so far ran two copies on the same PC. No UPnP: the host may need to forward the UDP port.
+- Load Game: the client needs the same save in its own profile.
+- The mission's chase car is not synced yet.
 - Target build only: Steam *Mafia* (app 40990), `Game.exe` SHA-256 `303eb95ee2de3433511ce0cb518921dcb96b62b0f64ebfcc436723ff5083f298`. The mod checks the exact bytes at its hook sites and stays off on any other build.
 - People can walk through mirrored traffic cars on the client.
 - Hurt animations of pedestrians shot by the client do not play on the host (deaths do).
