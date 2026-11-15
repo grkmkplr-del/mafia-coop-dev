@@ -6,6 +6,31 @@ Dates come from NOTES.md where it gives them, otherwise from the file dates of t
 
 ---
 
+## 0.253 – 0.269: taxi mission, Molotov Party, car doors (2026-11-15)
+- **0.253** *Confirmed: mission 2 (mise02a-taxi) reached safely on both; probe_0.252 = known-good base.* F10 (client): teleport to the host, 9 m behind its direction of travel, with the car.
+- **0.254** Car streams paused too long after a CHANGE_MISSION chain (pause now ends on a new epoch, 30 s). F10 on the host too. *Confirmed: cars visible at the Molotov Party start.*
+- **0.255** Skip votes carry the cutscene id (a vote from the previous cutscene no longer skips the next). *Confirmed: Molotov Party opening cutscenes in sync.*
+- **0.256** No ride re-seat while a coop-car build for that car is pending.
+- **0.257 – 0.258** Host could not enter the client's coop car (no door points): doors allowed and re-registered for cars the peer drives (F11 experiment removed).
+- **0.259 – 0.261** Host can open the client's car seats when standing at it; companions (Paulie) moved out of the coop car on both sides; NPC spheres inside a peer-driven car sunk.
+- **0.262 – 0.263** Door points re-registered every 500 ms on cars the peer drives; F3 refused inside the client's car (crash); Paulie mover extended; DLL-detach return addresses logged.
+- **0.264** Molotov Party: no coop car (both start in "auto"; the client rides).
+- **0.265** Parked mission cars "enemycar*" (Morello's garage) synced by save hash (MCD1); client hits on them sent; car Hit hooked.
+- **0.266** Detector counts host + proxy as one (Morello's bar trigger never fired with both players near). Broken glass not re-broken by loads.
+- **0.267** GARAGE_ENABLESTEAL (Ralph's lessons) replayed on the client.
+- **0.268** Action-menu no-pause patch tried and reverted at the owner's request. SEATFIX after a loaded save (nobody at the wheel). Host crash at F3 after leaving a traffic car fixed.
+- **0.269** Doors / seats of the car I got out of restored (could not get back in after a loaded save).
+
+## 0.219 – 0.252: checkpoints, enemies, F3 Retry, first missions (2026-11-15)
+- **0.219 – 0.222** Mid-mission hold moved to the script fade (ZATMYSE to black); NPC death attacker fixed (client counted friendly kills); client freeze after a skipped replayed cutscene (effects dropped while the gate was open) fixed.
+- **0.223 – 0.227** Enemy hit spheres follow NPCs brought in later; HUMAN_ADD/DEL/ACTIVATEWEAPON replayed; NPCs leaving cars on the host leave them on the client; NPC hand weapon synced; ground weapons in the right sector (visible indoors); corpses no longer solid.
+- **0.228 – 0.236** **Client-first checkpoints:** DETECTOR_INRANGE count fix (DETFIX), detector frame boxes woken for the client, ISPOINTINAREA area fix for the parking-lot checkpoint; checkpoint hold zone = that area ("Both players must be at the checkpoint").
+- **0.237 – 0.240** F3: host Retry key. 60 km/h limit found (car +0x1560), change dropped at the owner's request.
+- **0.241 – 0.243** Client crashes after F3 (roadblock during restart, seat freeing too early) fixed; client's own ENDOFMISSION held during restarts.
+- **0.244 – 0.246** Cutscene id (FNV hash) in the cs packet: hold counts only the same cutscene. F9: teleport to Salieri's bar. Intro ENDOFMISSION(passed) no longer held.
+- **0.247 – 0.251** Intro video (PLAY_AVI_INTRO) skipped in co-op. Client follows replayed cutscenes (pad = gating or replay hold); CSFOLLOW brings the client to the host after a cutscene moved it. CCGUARD around the city-caching walk.
+- **0.252** Client crash after the mission 1 -> 2 load (stale car pointers across CHANGE_MISSION): car streams paused until the new scene.
+
 ## 0.214 – 0.218: co-op HUD, co-op saves, mid-mission cutscene wait (2026-11-14)
 - **0.214** Co-op HUD hook after the game HUD (0x5BD8E8 -> hud_draw): lobby name over the other player's head (camera projection, font 3); health number in pkt_cs.pad3; friend-box calibration; TAB map arrow + name (map uv formula), pinned to the map edge.
 - **0.215 – 0.216** Friend box off; health 0-100 under the name (green >= 75, yellow >= 30, red), hidden after 3 s without a packet. Tag range 150 m.

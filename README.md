@@ -4,7 +4,7 @@
 
 A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays the story as Tommy and runs every mission script. The second player joins the same mission and sees the same world, the same NPCs, cars and police, and can fight, drive and ride along.
 
-**Status:** 🚧 Work in progress, current build **probe 0.218**. Full development history in [CHANGELOG.md](CHANGELOG.md), detailed research log in [NOTES.md](games/mafia-the-city-of-lost-heaven/NOTES.md).
+**Status:** 🚧 Work in progress, current build **probe 0.269**. Full development history in [CHANGELOG.md](CHANGELOG.md), detailed research log in [NOTES.md](games/mafia-the-city-of-lost-heaven/NOTES.md).
 
 ---
 
@@ -24,6 +24,9 @@ A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays th
 - **ESC does not pause** the world (needed for co-op).
 - **Co-op HUD** (being tested): name and health over the other player's head, other player on the TAB map.
 - **Co-op saves** in `savecoop\` (being tested), separate from single-player saves.
+- **Checkpoints.** Client-first checkpoints count (detector / area fixes); the host holds the scene fade until both are in the checkpoint area.
+- **Keys.** F3 host Retry, F9 teleport to Salieri's bar, F10 teleport to the other player.
+- **Story progress.** Played together from a New Game into mission 3 (Molotov Party).
 - **Scene changes together.** The host waits at an exit until both players are there; the car you drove or rode in comes along through the load.
 - **Traffic.** Host traffic and car paint are mirrored on the client. Stealing a traffic car and pulling the driver out work on both sides.
 - **Pedestrians.** Street pedestrians mirrored with the same skins, states (walking, crouching, lying) and deaths. Client hits on pedestrians reach the host.

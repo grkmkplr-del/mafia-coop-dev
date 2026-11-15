@@ -168,6 +168,7 @@ static u32 g_stale[32], g_nstale;
 static int is_stale(u32 a) { for (u32 i = 0; i < g_nstale; i++) if (g_stale[i] == a) return 1; return 0; }
 static u32 g_cs_hold_last;   /* 0.172: forward (gate) */
 static u32 g_cs_replayed_t, g_scene_t;   /* 0.175 */
+static int g_cs_replay_hold;   /* 0.222: a host cutscene replayed here: keep applying the host's effects until the gate closes again */
 static int g_dark;
 static u32 g_cs_peer_busy_t;   /* 0.177: forward */
 static int cs_playing(void);
@@ -220,6 +221,17 @@ static u32 g_net_port = 27801, g_net_ip = 0x0100007Fu;   /* 0.161: chosen in the
 #define CS_MAGIC 0x3155434Du /* "MCU1" (0.160: "MCS1" was STATUS_MAGIC, every cutscene packet went to status_recv): both ways, cutscene state {waiting at RECLOAD, playing, wants to skip} (0.155) */
 static void cs_recv(void *buf, int len);
 static int cs_hold(u32 op);
+static u32 g_cs_id;   /* 0.244: my current cutscene file hash */
+static int csz_hold(u8 *script);   /* 0.219 */
+static void det_vol_tick(u32 now);   /* 0.231 */
+static void det_proxy_fix(u8 *script, u32 *instr);   /* 0.229 */
+static u8 *g_1a_script; static u32 g_1a_ip; static u32 g_epoch_t;   /* 0.234 */
+static void area_fix(u8 *script, u32 *instr);   /* 0.235 */
+static volatile u32 g_avi_script_t;   /* 0.249: when a script ran PLAY_AVI_INTRO (op 0x165) */
+static u32 g_cm_hold_t, g_cm_hold_ep;   /* 0.252: CHANGE_MISSION seen: car streams off until the new scene (0.254: or a new epoch) */
+static void cars_forget_all(void);
+static u32 g_area_fr, g_area_t;   /* 0.235 */
+static u32 g_detfix_t; static u8 *g_detfix_script; static u32 g_detfix_trace;   /* 0.230 */
 #define TX_MAGIC 0x3158544Du /* "MTX1": host -> client, red crime text id for the client's HUD (0.150) */
 static void tx_recv(void *buf, int len);
 #define WS_MAGIC 0x3153574Du /* "MWS1": host -> client, the proxy's police entry (wanted state, for the client's HUD) (0.149) */
@@ -267,12 +279,22 @@ static void reseat_tick(u32 me, u32 now);           /* 0.201 */
 static u32 g_reseat_t;
 static u32 g_keep_mode, g_retry_cc_t; static char g_keep_model[40], g_keep_cname[32], g_last_wheel[32], g_retry_wheel[32];   /* 0.211: my last car at the wheel, and that at a Retry */   /* 0.202: the client's garage choice, for Retries in the next scene */
 static void retry_cc_tick(u32 me, u32 now);
+static void host_retry_key(u32 now, u32 m, u32 me);   /* 0.237 */
+static void bar_tp_key(u32 now, u32 m, u32 me);   /* 0.245 */
+static void cs_follow_tp(u32 now, u32 me);   /* 0.250 */
+static void host_tp_key(u32 now, u32 m, u32 me);   /* 0.253 */
+static int peer_drives(u32 car, u32 now);
+static void speed_scan(u32 now, u32 m, u32 me);   /* 0.238 */
 static u32 g_miss_hash, g_miss_t, g_pc_car, g_pc_hash, g_pc_try_t; static float g_miss_pos[3], g_miss_rot[4];
 static int zone_hold(void);
 static u32 g_scene_gen;                  /* 0.197: +1 on every scene change (a garage -> city load keeps the mission pointer) */
 static void car_diff_log(const char *what, const u8 *a, const u8 *b, u32 len);
+#define PCD_MAGIC 0x3144434Du /* "MCD1": either side, a parked mission car's full state after damage (0.265) */
 #define AIC_MAGIC 0x3143414Du /* "MAC1": host -> client, a car driven by a game character (chase car...): its full state (0.184) */
 static void aic_recv(void *buf, int len);
+static void pcd_recv(void *buf, int len);
+static void install_car_hit_hook(void);
+static void pcd_tick(u32 mission, u32 me, u32 now);
 static void aic_tick(u32 mission, u32 me, u32 now);
 static int aic_fed(u32 car);
 #define CARS_MAGIC 0x3256434Du /* "MCV2": the driven car's full state, the game's own save of it (vtbl+0x5C) */
@@ -407,6 +429,7 @@ static void npc_recv(void *buf, int len);
 static u32 g_hit_orig, g_hit_seq;
 static void hit_recv(void *buf, int len);
 static void npc_apply_all(u32 now);
+static int npc_in_peer_car(const float *p);   /* 0.261 */
 static void status_tick(u32 now, u32 player);
 static void status_recv(void *buf, int len);
 static void npc_send(u32 now, u32 mission, u32 player);
@@ -491,6 +514,7 @@ static void tick(void) {
             if (last_p && p != last_p) {   /* 0.186: a new scene or the menu: the cars I follow may be freed */
                 cars_forget_all();
             }
+            if (g_cm_hold_t && last_p && (p != last_p || pf != last_pf)) { g_cm_hold_t = 0; put("CAR: new scene after CHANGE_MISSION, car streams on again\r\n"); }   /* 0.252 (0.254: the scene change above already dropped the cars) */
             /* 0.197: the garage -> city load (CHANGE_MISSION) keeps the mission pointer: every list keyed on it (the NPC cache,
                drivers, traffic, doors, items) kept the old scene's freed actors (client crash in npc_apply_all, +0x1242F) */
             if (last_p && (p != last_p || pf != last_pf)) { scene_caches_reset(); g_dlg_t = 0; }
@@ -528,14 +552,20 @@ static void tick(void) {
         }
         puppet_tick(m, p);
         if (m && p) proxy_tick(m);
+        if (m && p && g_role == 0) det_vol_tick(now);   /* 0.231 */
         if (m && p) carry_tick(p, now);
         if (m && p) cc_tick(m, p, now);
         if (m && p) pc_tick(m, p, now);
         if (m && p) reseat_tick(p, now);
         if (m && p) retry_cc_tick(p, now);
+        if (m && p && g_role == 0) host_retry_key(now, m, p);   /* 0.237 */
+        if (m && p && g_role >= 0) bar_tp_key(now, m, p);   /* 0.245 */
+        if (m && p) cs_follow_tp(now, p);   /* 0.250 */
+        if (m && p && g_role >= 0) host_tp_key(now, m, p);   /* 0.253 (0.254: host too, to the client) */
         if (g_dlg_t && now - g_dlg_t > 180000) dialog_end("3 minutes");   /* 0.207 */
         if (m && p) copdiag_tick(m, p, now);
         if (m && p) aic_tick(m, p, now);
+        if (m && p) pcd_tick(m, p, now);
         if (m && p) death_tick(m, p);
         if (m && p) arrest_tick(m, p);
         if (m && p) actor_watch(m);
@@ -553,10 +583,10 @@ static void tick(void) {
         if (g_role == 1 && !p) g_my_start_t = 0;
         if (g_role == 1 && g_gate_cfg) {
             if (!p) {
-                if (g_gating) { put("gate: player gone, scripts released\r\n"); g_gating = 0; }
+                if (g_gating) { put("gate: player gone, scripts released\r\n"); g_gating = 0; } g_cs_replay_hold = 0;
                 g_mission_t = 0;
             } else {
-                if (m != g_gate_mission) { g_gate_mission = m; g_mission_t = now; g_gating = 0; }
+                if (m != g_gate_mission) { g_gate_mission = m; g_mission_t = now; g_gating = 0; g_cs_replay_hold = 0; }
                 if (!g_mission_t) g_mission_t = now; /* player back after a load: start the gate delay again */
                 if (g_last_recwait && now - g_last_recwait < 3000) g_mission_t = now; /* still in a cutscene: wait for it to end */
                 /* 0.170: also while the recorder plays: the intro waits without RECWAITFOREND, the gate froze the client's
@@ -574,7 +604,7 @@ static void tick(void) {
                 int host_plays = g_host_ingame_since && now - g_host_ingame_since > 3000 && now - g_host_hud_t < 2000
                                  && !(g_cs_peer_busy_t && now - g_cs_peer_busy_t < 3000);   /* 0.177: and no cutscene there */
                 if (!g_gating && g_mission_t && now - g_mission_t >= (u32)g_gate_delay && host_plays) {
-                    g_gating = 1;
+                    g_gating = 1; g_cs_replay_hold = 0;
                     put("gate: client scripts frozen ("); putn((u32)g_gate_delay); put(" ms after the player appeared)\r\n");
                 }
             }
@@ -642,16 +672,123 @@ static void loaddo_ediag(u8 *script, u32 *instrs, u32 ip) {   /* 0.203: its 0x10
     (void)lastip; (void)lines;
 }
 /* called from the base stub: script object, pointer to {opcode, args} */
+/* 0.223 diagnostic: when does a detector's script run (host: the trigger; client: does its own detector still fire while
+   the gate holds its scripts?). A detector script waits for its hit without running commands, so a run after 3 s of
+   silence is an event. Cached by script pointer so the name is looked up once. */
+static void det_diag(u8 *script, u32 op) {
+    static u8 *sp[64]; static u8 isdet[64]; static u32 last[64]; static int n;
+    if (g_role < 0 || op == 0x2E) return;
+    int k; for (k = 0; k < n; k++) if (sp[k] == script) break;
+    if (k == n) {
+        if (n >= 64) return;
+        const char *on = (const char *)rd((u32)script + 0x44); (void)on;
+        u32 owner = rd((u32)script + 0x44), fr = owner ? rd(owner + 0x68) : 0;
+        const char *nm = fr ? (const char *)rd(fr + 0x100) : 0;
+        sp[n] = script; isdet[n] = nm && !IsBadReadPtr(nm, 4) && nm[0] == 'd' && nm[1] == 'e' && nm[2] == 't'; last[n] = 0; n++;
+        /* 0.228 diagnostic: dump a detector script once (host): which commands decide that "the player is here" */
+        static u32 dumped_lines;
+        if (isdet[n - 1] && g_role == 0 && dumped_lines < 4000) {
+            u32 b = rd((u32)script + 0x10), e = rd((u32)script + 0x14), cnt = (b && e > b) ? (e - b) / 8 : 0;
+            put("DETDUMP \""); putsafe(nm, 31); put("\" "); putn(cnt); put(" commands\r\n");
+            for (u32 i = 0; i < cnt && i < 400 && dumped_lines < 4000; i++, dumped_lines++) {
+                u32 o = rd(b + i * 8), ar = rd(b + i * 8 + 4);
+                put("DD "); putn(i); put(" "); putx(o);
+                if (ar && !IsBadReadPtr((void *)ar, 24)) { put(" "); const u8 *q = (const u8 *)ar; for (int j = 0; j < 24; j++) { const char *hx = "0123456789abcdef"; char t[3] = {hx[q[j] >> 4], hx[q[j] & 15], 0}; put(t); } put(" \""); putsafe((const char *)ar, 24); put("\""); }
+                put("\r\n");
+            }
+            flush();
+        }
+    }
+    if (!isdet[k]) return;
+    u32 now = GetTickCount();
+    if (g_detfix_trace && script == g_detfix_script) {   /* 0.230 diagnostic: where does the script go after the client counted */
+        g_detfix_trace--; put("DETTRACE ip="); putn(*(u32 *)(script + 0x1C)); put(" op="); putx(op); put(" t="); putn(now - g_t0); put("\r\n");
+    }
+    if (last[k] && now - last[k] > 3000 && g_role == 0) {   /* 0.230 diagnostic: who woke a sleeping detector script (return addresses) */
+        static u32 nst;
+        if (nst < 40) {
+            nst++; u32 *sp0 = (u32 *)__builtin_frame_address(0); int got = 0;
+            put("DETWAKE stack:");
+            for (int q = 0; q < 160 && got < 14; q++) {
+                if (IsBadReadPtr(sp0 + q, 4)) break;
+                u32 r = sp0[q];
+                if (r < 0x401005u || r > 0x61F000u || IsBadReadPtr((void *)(r - 5), 5)) continue;
+                const u8 *c = (const u8 *)r;
+                if (c[-5] == 0xE8 || (c[-6] == 0xFF && (c[-5] & 0x38) == 0x10) || (c[-2] == 0xFF && (c[-1] & 0x38) == 0x10) || (c[-3] == 0xFF && (c[-2] & 0x38) == 0x10)) { put(" "); putx(r); got++; }
+            }
+            put("\r\n");
+        }
+    }
+    if (!last[k] || now - last[k] > 3000) {
+        u32 owner = rd((u32)script + 0x44), fr = owner ? rd(owner + 0x68) : 0;
+        const char *nm = fr ? (const char *)rd(fr + 0x100) : "";
+        put("DETDIAG: "); put(g_role == 0 ? "host" : "client"); put(" \""); putsafe(nm, 31); put("\" runs ip="); putn(*(u32 *)(script + 0x1C)); put(" op="); putx(op);
+        put(" +0x64="); putn(*(u8 *)(script + 0x64)); put(" gating="); putn((u32)g_gating);
+        float *pp = player_pos(); if (pp) { put(" me="); putf(pp[0]); put(" "); putf(pp[1]); put(" "); putf(pp[2]); }
+        put("\r\n");
+    }
+    last[k] = now;
+}
 void __cdecl on_base(u8 *script, u32 *instr) {
     u32 op = instr[0];
     g_total++;
+    det_diag(script, op);   /* 0.223 */
+    if (op == 9 && g_role == 0 && !g_replaying) det_proxy_fix(script, instr);   /* 0.229 */
+    if (op == 9 && g_role == 0 && !g_replaying) area_fix(script, instr);   /* 0.235 */
+    if (op == 0x1A) { g_1a_script = script; g_1a_ip = *(u32 *)(script + 0x1C); }   /* 0.234 */
+    if (0 && (op == 138 || op == 377) && instr[1] && !IsBadReadPtr((void *)instr[1], 8)) {   /* 0.238 diagnostic: POLICEMANAGER_SETSPEED / POLICE_SPEED_FACTOR */
+        static u32 n; if (n++ < 40) { const u32 *a = (const u32 *)instr[1]; put("SPEEDOP "); putn(op); put(" args "); putx(a[0]); put(" "); putx(a[1]); put(" ("); putf(*(const float *)&a[0]); put(" "); putf(*(const float *)&a[1]); put(")\r\n"); }
+    }
+    if (op == 0x165) g_avi_script_t = GetTickCount() | 1;   /* 0.249: PLAY_AVI_INTRO: the video is skipped in co-op */
+    /* 0.251: the host still played the video (0.250 log: "AVI: video started" right after its op 0x165): in co-op the
+       command itself is now stepped over (ip + 1, then the executor's WAIT exit: the next tick runs the next command). */
+    if (op == 0x165 && g_role >= 0 && !g_replaying) {
+        *(u32 *)(script + 0x1C) += 1;
+        put("AVI: co-op: PLAY_AVI_INTRO stepped over (no intro video)\r\n");
+        g_gate_now = 1; return;
+    }
     loaddo_diag(script, instr, op);   /* 0.202 */
     if (g_leaving_t && GetTickCount() - g_leaving_t < 60000) { g_gating = 0; return; }   /* 0.196: leaving the mission: no holds at all */
     if ((op == 44 || op == 45) && !g_replaying && g_role == 1 && g_cs_replayed_t && cs_playing()) { tick(); g_gate_now = 1; return; }   /* 0.177 */
+    /* 0.224: the gate is open only for the host's replayed cutscene: my own scripts run meanwhile, and my own copy of the
+       trigger script (I stand in its detector too) faded my screen to black ~2 s after the cutscene (0.223 log: HUD flag
+       0x8000 back on here, not on the host). My own fades wait; +0x64 off so an event loop cannot spin on it. */
+    /* 0.243: client, during my restart after a host Retry: "gate: player gone, scripts released" lets my old scene's
+       scripts run while the load is going on; the taxi mission's own script then saw its actors vanish and ran
+       ENDOFMISSION(failed) (0x4716ED -> 0x5B83F0 game over, the Retry menu at 0x47179F, a fade to black): my car came
+       back upside down and the screen stayed black until the next Retry. My own ENDOFMISSION waits while I restart. */
+    /* 0.245: also at any other time while the host is in touch: at the bar (end of mission 1) my own script decided
+       "You deserted Paulie and Sam" and failed my mission (Retry back to its start) while the host went on: then both
+       waited at different cutscenes. The host's own end (passed / failed) reaches me as an effect and is handled there. */
+    /* 0.246: only a FAILED end waits while the host is merely in touch: the new-game intro ends with my own
+       ENDOFMISSION(passed) (it loads the first mission), and holding that left the client on a black screen. */
+    if (op == 0x25 && g_role == 1 && !g_replaying && (g_reload_t || g_restart_pending || g_dark ||
+        (g_rx && GetTickCount() - g_tb < 10000 && instr[1] && !IsBadReadPtr((void *)instr[1], 4) && *(u32 *)instr[1] == 0))) {
+        static u32 lg; if (GetTickCount() - lg > 3000) { lg = GetTickCount(); put("EFX: my own ENDOFMISSION held (restarting with the host)\r\n"); }
+        *(u8 *)(script + 0x64) = 0; tick(); g_gate_now = 1; return;
+    }
+    if (op == 0xEA && g_role == 1 && !g_replaying && g_cs_replay_hold) {
+        static u32 lg; if (GetTickCount() - lg > 3000) { lg = GetTickCount(); put("EFX: my own fade held (the host's cutscene is being replayed here)\r\n"); }
+        *(u8 *)(script + 0x64) = 0; tick(); g_gate_now = 1; return;
+    }
+    if (op == 0xEA && g_role == 0 && !g_replaying && instr[1] && !IsBadReadPtr((void *)instr[1], 4) && *(u32 *)instr[1] == 1 && csz_hold(script)) { tick(); g_gate_now = 1; return; }   /* 0.219: fade to black waits for both */
+    if ((op == 44 || op == 45) && instr[1] && !IsBadReadPtr((void *)instr[1], 16)) {   /* 0.244: which cutscene (also a replayed one) ("record01a.rep") */
+        const char *fn = (const char *)instr[1]; u32 h = 2166136261u;
+        for (int k = 0; k < 40 && fn[k]; k++) h = (h ^ (u8)(fn[k] | 0x20)) * 16777619u;
+        g_cs_id = h ? h : 1;
+    }
     if ((op == 44 || op == 45) && !g_replaying && cs_hold(op)) { tick(); g_gate_now = 1; return; }   /* 0.155: RECLOAD / RECLOADFULL waits for the other player */
     /* 0.197: CHANGE_MISSION (52, e.g. the garage exit -> the city) runs on the host only once both players are together */
     if (op == 52 && g_role == 0 && !g_replaying && zone_hold()) { tick(); g_gate_now = 1; return; }
-    if (op == 52 && (g_role == 0 ? !g_replaying : g_replaying)) carry_freeze(g_role == 0 ? "CHANGE_MISSION here" : "the host's CHANGE_MISSION");
+    if (op == 52 && (g_role == 0 ? !g_replaying : g_replaying)) {
+        carry_freeze(g_role == 0 ? "CHANGE_MISSION here" : "the host's CHANGE_MISSION");
+        /* 0.252: client crash after the mise02a-taxi load: 0x429679 in 0x429580 (car doors) on the old mission's "taxi"
+           (0xD28BF60), freed by the load: g_rc still held it (the host drove it), the mission pointer and the epoch stay
+           across CHANGE_MISSION, and the "peer left -> doors re-registered" step ran on it. Now every car reference is
+           dropped here and the car streams stay off until the new scene is seen (or 60 s). */
+        cars_forget_all(); g_cm_hold_t = GetTickCount() | 1; g_cm_hold_ep = g_role == 0 ? g_epoch : g_host_epoch;
+        put("CAR: CHANGE_MISSION: car streams paused until the new scene\r\n");
+    }
     if (g_role == 1) reg_script(script);
     /* RECWAITFOREND (0x2E) is a wait on this copy's own cutscene recording: let it run, or a cutscene that started here never ends */
     if (g_role == 1 && op == 0x2E && !g_replaying) {
@@ -666,6 +803,7 @@ void __cdecl on_base(u8 *script, u32 *instr) {
     /* saves stay host-only: AUTOSAVEGAME (0x81), AUTOSAVEGAMEFULL (0x82) */
     if (g_role == 0 && g_replay_on && op < 0x190 && (EFFECT_OPS[op >> 3] >> (op & 7) & 1) && op != 0x81 && op != 0x82 && op != 0x2E /* RECWAITFOREND (46): a wait, not a change */) eff_send(script, op);
     else if (g_role == 0 && g_replay_on && (op == 0x84 || op == 0xE0 || op == 0x15F)) eff_send(script, op);   /* 0.207: HUMAN_TALK, HUMAN_STOPTALK, SUBTITLE */
+    else if (g_role == 0 && g_replay_on && op == 0x6F) { eff_send(script, op); put("STEAL: host learned a car (GARAGE_ENABLESTEAL), sent to the client\r\n"); }   /* 0.267 */
     if (g_role == 0 && op < 0x190 && (EFFECT_OPS[op >> 3] >> (op & 7) & 1) && g_eff_lines < EFF_LIMIT) {
         g_eff_lines++;
         put("EFF t="); putn(GetTickCount() - g_t0); put(" s="); putx((u32)script);
@@ -987,6 +1125,7 @@ static void net_rx(u32 now) {
         if (magic == SV_MAGIC) { sv_recv(rbuf, n); continue; }
         if (magic == SVA_MAGIC) { sva_recv(rbuf, n); continue; }
         if (magic == AIC_MAGIC) { aic_recv(rbuf, n); continue; }
+        if (magic == PCD_MAGIC) { pcd_recv(rbuf, n); continue; }
         if (magic == AID_MAGIC) { aid_recv(rbuf, n); continue; }
         if (magic == TRF_MAGIC) { trf_recv(rbuf, n); continue; }
         if (magic == TRS_MAGIC) { trs_recv(rbuf, n); continue; }
@@ -1455,7 +1594,12 @@ static void eff_apply_queue(void) {
     while (g_eq_tail != g_eq_head) {
         pkt_eff *e = &g_equeue[g_eq_tail];
         g_eq_tail = (g_eq_tail + 1) & (EQ - 1);
-        if (!g_gating) { g_eff_early++; continue; } /* our own scripts still run: they do this themselves */
+        /* 0.222: not while the gate is open only because the host's replayed cutscene plays (0.177 opens it for any
+           cutscene): my own scripts are elsewhere and never do the host's after-cutscene part. 0.221 log: seq 96..160
+           (RECUNLOAD, the fade back in, placements) dropped as "early": black screen / camera stuck on the last shot. */
+        /* 0.267: GARAGE_ENABLESTEAL (0x6F, Ralph teaching a car's lock) always: the client's own Ralph script never got
+           there in the same mission (the client could steal that model only from the next mission on) */
+        if (!g_gating && !g_cs_replay_hold && e->op != 0x6F) { g_eff_early++; continue; } /* our own scripts still run: they do this themselves */
         if (e->epoch != g_host_epoch || g_host_epoch_t > g_my_start_t + 20000) {   /* 0.218: + 20 s: on a mission change the client often loads first (0.217: mission 2's effects were all dropped) */
             /* the host (re)started this mission after we did: its opening effects would replay a cutscene here */
             g_eff_stale++;
@@ -1490,7 +1634,7 @@ static void eff_apply_queue(void) {
         /* the executor's advance (0x46CB40) writes +0x1C ip, +0x20 previous ip and +0x24 wait timer: restore all three */
         u32 s_ip = *(u32 *)(sc + 0x1C), s_prev = *(u32 *)(sc + 0x20), s_timer = *(u32 *)(sc + 0x24);
         *(u32 *)(sc + 0x1C) = e->ip;
-        if (e->op == 0x2C || e->op == 0x2D) g_cs_replayed_t = GetTickCount();   /* 0.175: a cutscene of the host's script */
+        if (e->op == 0x2C || e->op == 0x2D) { g_cs_replayed_t = GetTickCount(); if (!g_cs_replay_hold) put("EFX: host cutscene replayed: its effects keep coming in until my scripts are frozen again\r\n"); g_cs_replay_hold = 1; }   /* 0.175: a cutscene of the host's script */
         g_replaying = 1;
         ((void(THISCALL *)(u32, u32))vfn((u32)sc, 0x1C))((u32)sc, 0);
         g_replaying = 0;
@@ -1611,7 +1755,7 @@ static pkt_act g_apkt;
 /* client cache: host actor name hash -> local actor, frame and its bones (with their name hashes) */
 #define NPC_CACHE 160
 typedef struct { u32 namehash, actor, frame, nb; u32 bone[ACT_BONES], bh[ACT_BONES]; u32 last_rx;
-                 u32 ta, tb, snaps; float a[7], b[7]; float ba[ACT_BONES][7], bb[ACT_BONES][7]; u32 bmap[ACT_BONES]; u32 dead; } npc_slot;
+                 u32 ta, tb, snaps; float a[7], b[7]; float ba[ACT_BONES][7], bb[ACT_BONES][7]; u32 bmap[ACT_BONES]; u32 dead, wtry, wlog, outt; } npc_slot;
 static npc_slot g_nc[NPC_CACHE];
 static u32 g_nc_n, g_nc_built, g_nc_mission;
 static void npc_cache_build(u32 now, u32 mission, u32 player) {
@@ -1625,7 +1769,7 @@ static void npc_cache_build(u32 now, u32 mission, u32 player) {
         u32 bl[MAX_BONES], nb = 0;
         collect_bones(f, bl, &nb, 0);
         if (nb < 10) continue;
-        c->namehash = str_hash(frame_name(f)); c->actor = acts[i]; c->frame = f; c->last_rx = 0; c->snaps = 0; c->dead = 0;
+        c->namehash = str_hash(frame_name(f)); c->actor = acts[i]; c->frame = f; c->last_rx = 0; c->snaps = 0; c->dead = 0; c->outt = 0;
         c->nb = nb > ACT_BONES ? ACT_BONES : nb;
         for (u32 j = 0; j < c->nb; j++) { c->bone[j] = bl[j]; c->bh[j] = bone_hash(bl[j]); }
         g_nc_n++;
@@ -1677,7 +1821,7 @@ static void npc_send(u32 now, u32 mission, u32 player) {
             static u32 dh[32], dn; u32 h = g_apkt.namehash, k = 0; for (; k < dn && dh[k] != h; k++) ;
             if (k == dn && dn < 32) { dh[dn++] = h; put("NPC tx: \""); putsafe(g_apkt.name, 24); put("\" is dead, still streaming it\r\n"); }
         }
-        g_apkt.vis = rdf(f + 0xAC) & 1;
+        g_apkt.vis = (rdf(f + 0xAC) & 1) | (rdf(acts[i] + 0x98) ? 2u : 0u) | ((u32)*(u16 *)(acts[i] + 0x4A0) << 16);   /* 0.225: bit 1 = in a car here; 0.226: bits 16..31 = weapon in hand (inventory +0x480, hand slot +0x20) */
         for (u32 j = 0; j < nb; j++) {
             float *q = (float *)(bl[j] + 0x9C), *bp = (float *)(bl[j] + 0x80);
             g_apkt.bones[j].h = bone_hash(bl[j]);
@@ -1753,6 +1897,40 @@ static void npc_recv(void *buf, int len) {
     c->last_rx = now;
     u32 f = c->frame;
     if ((rdf(f + 0xAC) & 1) != (a->vis & 1)) ((void(WINAPI *)(u32, u32))vfn(f, 0x24))(f, a->vis & 1);   /* 0.136: police pool cops: shown when the host shows them */
+    /* 0.225: out of the car on the host, still seated here (parking lot: Enemy_gr3_ridic / Enemy_gr3_3 came by car; their
+       scripts left it on the host, mine are frozen): a seated human's hit spheres are not moved (0x576040 takes its car
+       path), so bullets went through them. Take him out of his seat here too. */
+    /* 0.242: client crash after a host Retry (0x57AF9F, human update reading [car +0x60C] with car 0): right after the
+       host's Retry its NPCs are all out of their cars, the packets arrived before my own restart began, and the seated
+       copies of my old scene got +0x98 = 0 while still in their in-car state. Only when the host has had him out for
+       3 s and no restart / dark / fresh scene is going on here. */
+    if (a->vis & 2) c->outt = 0; else if (!c->outt) c->outt = now ? now : 1;
+    if (!(a->vis & 2) && c->outt && now - c->outt >= 3000 && !g_restart_pending && !g_reload_t && !g_dark && !(g_scene_t && now - g_scene_t < 10000)) {
+        u32 car = rdf(c->actor + 0x98);
+        if (car) {
+            if (okp(car, 0x2200) && rdf(car) == 0x00623618u) ((void(THISCALL *)(u32, u32, u32, u32))0x0041D810u)(car, 0, rdf(c->actor + 0xAC), 0);
+            if (rdf(c->actor + 0x98)) *(u32 *)(c->actor + 0x98) = 0;
+            static u32 nlc; if (nlc++ < 40) { put("NPC \""); putsafe(frame_name(f), 24); put("\" is out of the car on the host -> seat freed here\r\n"); }
+        }
+    }
+    /* 0.226: the weapon in the host's hand. Some NPCs get theirs from commands my frozen scripts never run (parking lot:
+       Enemy_gr3_ridic, Enemy_gr4_1..4 armed on the host, empty-handed here: nothing to see, nothing to drop). Give it the
+       way HUMAN_ADDWEAPON (0x46EEFE..) does: item {u16 id, ammo, ammo} into the inventory (0x6092B0 on human+0x480),
+       refresh (0x57EC20), take it in hand (0x528370 with 0x47B0B0's hand id). */
+    {   u32 wid = a->vis >> 16;
+        if (wid && wid < 0x100 && !c->dead && *(float *)(c->actor + 0x644) > 0.0f && rdf(c->actor + 0x10) == 27
+            && *(u16 *)(c->actor + 0x4A0) != (u16)wid && now - c->wtry > 2000) {
+            c->wtry = now;
+            u32 item[5] = {0, 0, 0, 0, 0};
+            *(u16 *)&item[1] = (u16)wid; item[2] = 50; item[3] = 50;
+            u32 inv = c->actor + 0x480;
+            ((void(THISCALL *)(u32, u32, u32))0x006092B0u)(inv, (u32)&item[1], 0);
+            ((void(THISCALL *)(u32))0x0057EC20u)(c->actor);
+            u32 hid = ((u32(THISCALL *)(u32, u32))0x0047B0B0u)(inv, 0) & 0xFFFF;
+            ((void(THISCALL *)(u32, u32))0x00528370u)(c->actor, hid);
+            if (c->wlog++ < 3) { put("NPC \""); putsafe(frame_name(f), 24); put("\" holds weapon "); putn(wid); put(" on the host -> given here, hand now "); putn(*(u16 *)(c->actor + 0x4A0)); put("\r\n"); }
+        }
+    }
     a->sector[31] = 0;
     if (a->sector[0] && lstrcmpiA(frame_name(rdf(f + 0x120)), a->sector) != 0) {
         u32 scene = g ? rdf(g + 0x10) : 0;
@@ -1779,7 +1957,7 @@ static void npc_recv(void *buf, int len) {
         float at[3] = {pp[0], pp[1] + 1.4f, pp[2]}, from[3] = {pp[0], pp[1] + 1.4f, pp[2] + 1.0f}, dir[3] = {0.0f, 0.0f, -1.0f}, dmg = 100000.0f;
         c->dead = 1;
         if (*(float *)(c->actor + 0x644) > 0.0f)
-            ((u32(THISCALL *)(u32, u32, u32, u32, u32, u32, u32, u32, u32))g_hit_orig)(c->actor, 0, (u32)at, (u32)from, 0, *(u32 *)&dmg, me, 6, (u32)dir);
+            ((u32(THISCALL *)(u32, u32, u32, u32, u32, u32, u32, u32, u32))g_hit_orig)(c->actor, 0, (u32)at, (u32)from, 0, *(u32 *)&dmg, c->actor, 6, (u32)dir);   /* 0.220: the NPC itself as the attacker. With my player it counted as my kill: friends killed in the host's cutscene (parking lot, Players_men) failed my mission */
         put("NPC \""); putsafe(frame_name(c->frame), 24); put("\" died on the host -> killed here too, energy "); putf(*(float *)(c->actor + 0x644)); put("\r\n");
     }
     if (!c->dead) *(float *)(c->actor + 0x644) = a->energy; /* host is the authority for NPC health */
@@ -1830,10 +2008,207 @@ static void menu_retry_check(u32 r) {
     if (g_keep_mode == 2 && g_keep_model[0]) g_retry_cc_t = GetTickCount() | 1;   /* 0.204: also my own game-over menu */
     for (int k = 0; k < 32; k++) g_retry_wheel[k] = g_last_wheel[k];   /* 0.211 */
 }
+/* 0.237: F4 = Retry for the host, any time in a mission (no failure needed): the same as picking Retry in the game-over
+   menu (mission+0x3665 = 0, mission+0x48 = 3 -> the mission loop loads the last autosave; the client follows the new
+   epoch like after any host Retry). Only while the game window is in front, edge-triggered, 4 s apart. */
+/* 0.238 diagnostic: where is the 60 km/h speed limit (police "speeding", the F5 limiter)? Every 15 s, list the offsets of
+   floats that look like it (60, 16.67 m/s, 40 mph = 17.88 m/s, 64.4) in the mission object, its police manager (+0x2DA0)
+   and the car I sit in. */
+static void speed_scan(u32 now, u32 m, u32 me) {
+    /* 0.239: the 0.238 scan found the car's 60 km/h at car actor +0x1560 (the only 60 in the car, the mission and the
+       police manager): the F5 limiter and, probably, the police speeding limit. Every 0.5 s the car I sit in, still at 60,
+       gets 90 km/h, on both machines (each has its own police and limiter). Other values are left alone. */
+    static u32 last, mis, nlog;
+    if (now - last < 500) return;
+    last = now;
+    if (m != mis) { mis = m; }
+    /* only the car I sit in: traffic may drive by the same value */
+    u32 ch = 0, c = me ? rdf(me + 0x98) : 0;
+    if (okp(c, 0x1564) && rdf(c + 0x10) == 4) {
+        float *lim = (float *)(c + 0x1560);
+        if (*lim > 59.99f && *lim < 60.01f) { *lim = 90.0f; ch++; }
+    }
+    if (ch && nlog < 20) { nlog++; put("SPEEDLIMIT: "); putn(ch); put(" my car 60 -> 90 km/h (+0x1560)\r\n"); }
+}
+static void hud_text(const char *t);
+static void host_retry_key(u32 now, u32 m, u32 me) {
+    static int was; static u32 last;
+    int fg = g_game_hwnd && GetForegroundWindow() == g_game_hwnd;
+    int down = fg && (GetAsyncKeyState(0x72 /* VK_F3 (0.238: F4 was next to F5, the speed limiter) */) & 0x8000) ? 1 : 0;
+    int edge = down && !was; was = down;
+    if (!edge || g_role != 0 || !m || !me) return;
+    if (now - last < 4000 || g_retry_pending || g_reload_t || rdf(m + 0x48) != 0) return;
+    last = now;
+    /* 0.262: host crash at Retry while sitting in the client's coop car (a car this mod made; the reload frees it under
+       the player). Not from inside it: get out first. */
+    { u32 c = rdf(me + 0x98);
+      if (c && (c == g_cc_car || cc_is_old(c) || rdf(c + 0x68) && frame_name(rdf(c + 0x68)) && frame_name(rdf(c + 0x68))[0] == 'c' && frame_name(rdf(c + 0x68))[1] == 'o' && frame_name(rdf(c + 0x68))[2] == 'o' && frame_name(rdf(c + 0x68))[3] == 'p')) {
+          hud_text("Retry: get out of the client's car first"); put("RETRYKEY: refused, I sit in the client's car\r\n"); return; } }
+    u32 f = rdf(me + 0x68);
+    g_retry_pending = now ? now : 1;
+    for (int k = 0; k < 3; k++) g_retry_pos[k] = f ? ((float *)(f + 0x40))[k] : 0;
+    if (g_keep_mode == 2 && g_keep_model[0]) g_retry_cc_t = now | 1;
+    for (int k = 0; k < 32; k++) g_retry_wheel[k] = g_last_wheel[k];
+    *(u8 *)(m + 0x3665) = 0; *(u32 *)(m + 0x48) = 3;
+    put("RETRYKEY: host pressed F3 -> Retry (mission+0x48 = 3)\r\n"); flush();
+}
+/* 0.245: F9 = go to Salieri's bar (Little Italy), on foot or with the car I drive, on both machines. The spot is the
+   street 16 m east of the bar's door (the end-of-mission-1 checkpoint was at -1740.75, -6.15, -4.32, reached driving
+   west along z = -4.5). The car keeps its heading; its simulation is moved with the frame (car_sim_follow). */
+static void car_sim_follow(u32 car);
+typedef struct { u32 magic; u8 waiting, playing, skipwant, pad; u32 pad2, pad3, csid; } pkt_cs;   /* 0.244: csid = hash of the cutscene file (RECLOAD/RECLOADFULL arg) */   /* 0.157: 16 bytes: net_tick drops packets under 12 bytes (0.156: both sides waited for ever) */
+static pkt_cs g_cs_peer; static u32 g_cs_peer_busy_t, g_cs_peer_skip_t, g_cs_peer_skip_id; static u32 g_cs_peer_t, g_cs_wait_t, g_cs_skipwant, g_cs_autoskip, g_cs_hold_last;
+/* 0.247: the new-game intro video (script op 0x165 PLAY_AVI_INTRO -> 0x55D460 "intro" -> LS3DF video player, vtable
+   LS3DF+0x9D670: +0x50 = the blocking play loop 0x10074D70, +0x2C = state (1 = stopped) 0x10074700, +0x18 = stop
+   0x10074270). Each machine plays it on its own; on one PC only the window in front can skip it, so the other player
+   waited at the next cutscene until this one's video ended. Now: while my video plays and the other player is already
+   waiting at a cutscene, my video is stopped (the loop asks +0x2C every frame: the stop is done there, on the game
+   thread, as the skip key would). */
+static u32 g_avi_orig50, g_avi_orig2c, g_avi_stop;
+static volatile u32 g_avi_player, g_avi_t, g_avi_skipped;
+static u32 WINAPI avi_state_wrap(u32 self) {
+    if (self && self == g_avi_player && !g_avi_skipped && g_role >= 0 && GetTickCount() - g_avi_t > 1500 &&
+        g_cs_peer.waiting && GetTickCount() - g_cs_peer_t < 3000) {
+        g_avi_skipped = 1;
+        put("AVI: the other player is already waiting at the next cutscene -> my intro video is skipped\r\n");
+        ((u32(WINAPI *)(u32))g_avi_stop)(self);
+    }
+    return ((u32(WINAPI *)(u32))g_avi_orig2c)(self);
+}
+static u32 WINAPI avi_play_wrap(u32 self) {
+    /* 0.249: in co-op the new-game intro video (intro.bik, from the script's PLAY_AVI_INTRO) is not played at all, on
+       both machines: straight on to the first cutscene. The start-up logos are left alone. */
+    if (g_role >= 0 && g_avi_script_t && GetTickCount() - g_avi_script_t < 3000) {
+        g_avi_script_t = 0;
+        put("AVI: co-op: the intro video is not played\r\n"); flush();
+        return 0;
+    }
+    g_avi_skipped = 0; g_avi_t = GetTickCount(); g_avi_player = self;
+    put("AVI: video started (role "); putn((u32)g_role); put(", script mark "); putn(g_avi_script_t ? GetTickCount() - g_avi_script_t : 0xFFFFFFFFu); put(" ms ago)\r\n"); flush();
+    u32 r = ((u32(WINAPI *)(u32))g_avi_orig50)(self);
+    g_avi_player = 0;
+    put("AVI: video ended\r\n");
+    return r;
+}
+static void install_avi_hook(void) {
+    u32 b = (u32)GetModuleHandleA("LS3DF.dll");
+    if (!b) { put("AVI: LS3DF.dll not found, no video hook\r\n"); return; }
+    u32 *vt = (u32 *)(b + 0x9D670);
+    if (IsBadReadPtr(vt, 0x60) || vt[0x50 / 4] != b + 0x74D70 || vt[0x2C / 4] != b + 0x74700 || vt[0x18 / 4] != b + 0x74270) {
+        put("AVI: video player vtable not as expected, no video hook\r\n"); return;
+    }
+    g_avi_orig50 = vt[0x50 / 4]; g_avi_orig2c = vt[0x2C / 4]; g_avi_stop = vt[0x18 / 4];
+    u32 old;
+    if (!VirtualProtect(&vt[0x2C / 4], 0x28, 0x04 /* PAGE_READWRITE */, &old)) { put("AVI: VirtualProtect failed\r\n"); return; }
+    vt[0x2C / 4] = (u32)avi_state_wrap; vt[0x50 / 4] = (u32)avi_play_wrap;
+    VirtualProtect(&vt[0x2C / 4], 0x28, old, &old);
+    put("AVI: video hook installed\r\n");
+}
+/* 0.250: move my player (or the car I drive) to tgt, the way ACTOR_SETPOS does (see bar_tp_key). 0 = not possible. */
+static int tp_me(u32 me, const float *tgt, const char *tag) {
+    u32 car = rdf(me + 0x98), obj = 0;
+    if (car && okp(car, 0x2200) && rdf(car + 0x10) == 4) {
+        if (rdf(me + 0xAC) != 0) { put(tag); put(": only the driver can take the car\r\n"); return 0; }
+        obj = car;
+    } else obj = me;
+    u32 f = rdf(obj + 0x68);
+    if (!okp(f, 0x130)) return 0;
+    u32 par = rdf(f + 0x120);
+    float pw[3] = { 0, 0, 0 };
+    if (okp(par, 0x50)) { pw[0] = *(float *)(par + 0x40); pw[1] = *(float *)(par + 0x44); pw[2] = *(float *)(par + 0x48); }
+    float loc[3] = { tgt[0] - pw[0], tgt[1] - pw[1], tgt[2] - pw[2] };
+    /* 0.247: the way the game's own ACTOR_SETPOS (op 0x6D, 0x470EEF) moves an actor. 0.245 only moved the frame and
+       shifted the car's sim (car_sim_follow): the driven car's physics put it back (it only rolled back a bit). Here:
+       actor+0x24 = position, frame position + update, scene re-filing (0x47ADF0 on game+0x10), and for a car (type 4)
+       0x4C31E0(sim, 0) and 0x422EE0(car), which copies the frame's matrix into the sim (0x4C3420). */
+    { float *ap = (float *)(obj + 0x24); ap[0] = tgt[0]; ap[1] = tgt[1]; ap[2] = tgt[2]; }
+    ((frame_set_pos_t)FN_SET_POS)(f, loc);
+    ((frame_update_t)vfn(f, 0x18))(f);
+    { u32 g = rdf(0x0063788Cu), sc = g ? rdf(g + 0x10) : 0;
+      if (sc && rdf(sc)) ((void(THISCALL *)(u32, u32))0x0047ADF0u)(sc, f); }
+    if (obj == car) {
+        ((void(THISCALL *)(u32, u32))0x004C31E0u)(car + 0x70, 0);
+        ((void(THISCALL *)(u32))0x00422EE0u)(car);
+    }
+    put(tag); put(obj == car ? ": moved with my car to " : ": moved on foot to "); putf(tgt[0]); put(" "); putf(tgt[1]); put(" "); putf(tgt[2]); put("\r\n");
+    return 1;
+}
+static void bar_tp_key(u32 now, u32 m, u32 me) {
+    static int was; static u32 last;
+    int fg = g_game_hwnd && GetForegroundWindow() == g_game_hwnd;
+    int down = fg && (GetAsyncKeyState(0x78 /* VK_F9 */) & 0x8000) ? 1 : 0;
+    int edge = down && !was; was = down;
+    if (!edge || !m || !me || now - last < 2000 || g_reload_t || g_dark || cs_playing()) return;
+    last = now;
+    static const float tgt[3] = { -1724.2f, -5.9f, -4.6f };
+    tp_me(me, tgt, "BARTP: F9 -> Salieri's bar");
+}
+/* 0.253: F10 (client only): to the host. Placed one car's gap behind it (9 m from its centre: half a car, a car, half
+   a car), behind = against the way the host last moved (its pos stream, a step every 2 m); with no movement seen yet,
+   9 m along x. With my car if I drive it (tp_me, as F9). */
+static float g_hdir[2]; static int g_hdir_ok;
+static void host_dir_track(void) {
+    static float lp[2]; static int have;
+    if (!g_rx) return;
+    float dx = g_rpos[0] - lp[0], dz = g_rpos[2] - lp[1], d2 = dx * dx + dz * dz;
+    if (!have || d2 > 400.0f * 400.0f) { lp[0] = g_rpos[0]; lp[1] = g_rpos[2]; have = 1; return; }   /* first sample / a jump */
+    if (d2 < 4.0f) return;
+    float d = x87_sqrt(d2);
+    g_hdir[0] = dx / d; g_hdir[1] = dz / d; g_hdir_ok = 1;
+    lp[0] = g_rpos[0]; lp[1] = g_rpos[2];
+}
+static void host_tp_key(u32 now, u32 m, u32 me) {
+    static int was; static u32 last;
+    host_dir_track();
+    int fg = g_game_hwnd && GetForegroundWindow() == g_game_hwnd;
+    int down = fg && (GetAsyncKeyState(0x79 /* VK_F10 */) & 0x8000) ? 1 : 0;
+    int edge = down && !was; was = down;
+    if (!edge || g_role < 0 || !m || !me || now - last < 2000 || g_reload_t || g_dark || cs_playing()) return;
+    last = now;
+    if (!g_rx || now - g_tb > 2000) { put("HOSTTP: F10: no fresh position of the other player\r\n"); return; }
+    float bx = g_hdir_ok ? -g_hdir[0] : 1.0f, bz = g_hdir_ok ? -g_hdir[1] : 0.0f;
+    float tgt[3] = { g_rpos[0] + bx * 9.0f, g_rpos[1] + 0.3f, g_rpos[2] + bz * 9.0f };
+    tp_me(me, tgt, g_hdir_ok ? "HOSTTP: F10 -> behind the other player" : "HOSTTP: F10 -> next to the other player (its heading not known yet)");
+}
+/* 0.258 (0.257's F11 removed): the host could not get into the client's car by any door. Host log, its copy of the
+   client's coop_car: "peer left ... points re-registered mask 0x0 -> 0x0 -> 0x0": not one door registered, while the
+   same steps give "0x0 -> 0x0 -> 0xf" on the mission's car. 0x429580(car, 0) registers door entry k (car+0x21CC, 0xA0
+   each) only when its +0xC is set and bit k of car+0x21C4 (allowed doors; the game's car reset 0x422EE0 sets it to -1)
+   is set. The coop_car copy is built by us, never reset by the game, and fed the driver's saved state. Before every
+   door (re)registration on a car the other player drives or drove: every entry +0xC = 1 and +0x21C4 = -1. */
+static void car_doors_allow(u32 car) {
+    if (!okp(car, 0x2200)) return;
+    u32 b = rdf(car + 0x21CC), e = rdf(car + 0x21D0), n = b && e > b ? (e - b) / 0xA0 : 0;
+    if (n > 8 || !b || IsBadReadPtr((void *)b, n * 0xA0)) return;
+    u32 a0 = rdf(car + 0x21C4), en = 0;
+    for (u32 k = 0; k < n; k++) { if (*(u8 *)(b + k * 0xA0 + 0xC)) en |= 1u << k; *(u8 *)(b + k * 0xA0 + 0xC) = 1; }
+    *(u32 *)(car + 0x21C4) = 0xFFFFFFFFu;
+    static u32 logged; if (logged < 20 && (a0 != 0xFFFFFFFFu || en != (1u << n) - 1)) { logged++; put("DOORS: \""); putsafe(frame_name(rdf(car + 0x68)), 30); put("\" had allowed "); putx(a0); put(" usable "); putx(en); put(" of "); putn(n); put(" doors: all allowed now\r\n"); }
+}
+/* 0.250: end of mission 1: the host's cutscene record01b drives the mission's taxi (with the host's Tommy in it) from the
+   bar to -1622, 35.7. Replayed here it drove my copy of that taxi, empty: I sat in my own car (coop_car) at the bar,
+   125 m away; the next cutscene's picture was wrong here and the scene exit (CHANGE_MISSION) waited for both players
+   for ever. While I follow the host's cutscenes (g_cs_replay_hold): if the host is more than 60 m away and has stood
+   still for 1.5 s, I am moved next to it (2.5 m aside), with my car if I drive it. At most every 10 s. */
+static void cs_follow_tp(u32 now, u32 me) {
+    static float hp[3]; static u32 still_t, last_tp;
+    if (g_role != 1 || !me || !g_cs_replay_hold || g_reload_t || g_dark || g_restart_pending) { still_t = 0; return; }
+    if (!g_rx || now - g_tb > 1000) { still_t = 0; return; }
+    float mv = (g_rpos[0] - hp[0]) * (g_rpos[0] - hp[0]) + (g_rpos[2] - hp[2]) * (g_rpos[2] - hp[2]);
+    if (mv > 1.0f) { hp[0] = g_rpos[0]; hp[1] = g_rpos[1]; hp[2] = g_rpos[2]; still_t = now; return; }
+    if (!still_t || now - still_t < 1500 || now - last_tp < 10000) return;
+    float *mp = player_pos(); if (!mp) return;
+    float dx = mp[0] - hp[0], dz = mp[2] - hp[2];
+    if (dx * dx + dz * dz < 60.0f * 60.0f) return;
+    last_tp = now;
+    float tgt[3] = { hp[0] + 2.5f, hp[1] + 0.3f, hp[2] };
+    put("CSFOLLOW: the host is "); putn((u32)x87_sqrt(dx * dx + dz * dz)); put(" m away after its cutscene\r\n");
+    tp_me(me, tgt, "CSFOLLOW");
+}
 static void status_tick(u32 now, u32 player) {
     if (g_role != 0 || g_sock == 0xFFFFFFFFu) return;
     static u32 had_player;
-    if (player && !had_player) { g_epoch++; g_epoch_retry = g_retry_pending ? 1 : 0; g_retry_pending = 0; put("epoch: host mission start #"); putn(g_epoch); put("\r\n"); g_last_status = 0; }
+    if (player && !had_player) { g_epoch++; g_epoch_t = GetTickCount(); g_epoch_retry = g_retry_pending ? 1 : 0; g_retry_pending = 0; put("epoch: host mission start #"); putn(g_epoch); put("\r\n"); g_last_status = 0; }
     /* 0.101: a Retry can rebuild the mission without the player object ever going away (same pointer before and after):
        then the epoch did not move and the client waited for the host for ever. After the host picked Retry: a new epoch
        once the player was carried more than 20 m (to the start / autosave point), or after 8 s at the latest. */
@@ -1938,13 +2313,27 @@ static void npc_apply_all(u32 now) {
         {   /* 0.87: an NPC sitting in the car I am in (host's companions boarding it): its spheres would sit inside the car
                and hold it (as the proxy's did on the host). Within 2 m of my car's centre they go 1 km down instead. */
             u32 g = rdf(0x0063788Cu), mm = g ? rdf(g + 0x24) : 0, me = mm ? rdf(mm + 0xE4) : 0, car = me ? rdf(me + 0x98) : 0;
-            u32 cf = car && rdf(car + 0x10) == 4 ? rdf(car + 0x68) : 0;
+            u32 cf = okp(car, 0x70) && rdf(car + 0x10) == 4 ? rdf(car + 0x68) : 0;
             float *cw = cf ? (float *)(cf + 0x40) : 0, *nw = (float *)(c->frame + 0x40);
             float dx = cw ? nw[0] - cw[0] : 99.0f, dz = cw ? nw[2] - cw[2] : 99.0f;
             /* 0.98: 2 m was too tight: at speed the NPC (interpolated, behind the car) came out of it, its spheres turned
                solid inside the car (crash when mounting a kerb). Now: seated in a car (+0x98) or within 4 m. */
             u32 ncar = rdf(c->actor + 0x98);
-            if (cw && ((ncar && rdf(ncar + 0x10) == 4) || dx * dx + dz * dz < 16.0f)) {
+            /* 0.249: client crash here (0x177A0, reading 0x41A00010): +0x98 held 20.0f, not a car: the actor was no longer
+               this NPC (freed / reused at the start of mission 1, right when I moved into my own car). */
+            if (!okp(ncar, 0x14)) ncar = 0;
+            if (rdf(c->actor + 0x68) != c->frame) { g_npc_applied++; continue; }
+            /* 0.227: a dead one: its spheres went on being moved onto the corpse every frame (and 0.223 switched them on),
+               so the body stayed solid here: the client could not walk over it. Off and 1 km down, like in a car. */
+            int dead_here = c->dead || *(float *)(c->actor + 0x644) <= 0.0f;
+            if (dead_here) {
+                *(u8 *)(c->actor + 0x694) = 0;
+                u32 sb = rdf(c->actor + 0x688), sn = rdf(c->actor + 0x690);
+                for (u32 k = 0; sb && k < sn && k < 64; k++) { u32 sp = rdf(sb + k * 4); if (sp && !IsBadReadPtr((void *)(sp + 0x10), 12)) ((float *)(sp + 0x10))[1] = -1000.0f; }
+            } else
+            /* 0.261: also when the host has it sitting in a car I see driven by the peer (Molotov Party: Paulie in the host's
+               "auto"; here he stands inside that car, solid, and my "get in" at its doors went nowhere) */
+            if ((cw && ((ncar && rdf(ncar + 0x10) == 4) || dx * dx + dz * dz < 16.0f)) || npc_in_peer_car(nw)) {
                 u32 sb = rdf(c->actor + 0x688), sn = rdf(c->actor + 0x690);
                 for (u32 k = 0; sb && k < sn && k < 64; k++) { u32 sp = rdf(sb + k * 4); if (sp && !IsBadReadPtr((void *)(sp + 0x10), 12)) ((float *)(sp + 0x10))[1] = -1000.0f; }
             } else {
@@ -1955,7 +2344,20 @@ static void npc_apply_all(u32 now) {
                     ((void(THISCALL *)(u32))0x00575CA0u)(c->actor);
                     static u32 nmk; if (nmk++ < 40) { put("NPC: hit spheres made for \""); putsafe(frame_name(c->frame), 24); put("\" ("); putn(rdf(c->actor + 0x690)); put(")\r\n"); }
                 }
-                ((void(__attribute__((fastcall)) *)(u32))0x00576040u)(c->actor);
+                /* 0.223: +0x694 = hit spheres live (0x576040 only moves them when it is set). Enemies the host's script
+                   brought in after a cutscene (parking lot Enemy1..7, kept at -163 until then) had it off here: their
+                   spheres stayed in the holding room, bullets went through them. On while the host has it alive. */
+                const char *fnm = frame_name(c->frame);
+                int fmv = fnm && fnm[0] == 'f' && fnm[1] == 'm' && fnm[2] == 'v' && fnm[3] == '_';
+                if (!*(u8 *)(c->actor + 0x694) && !c->dead && *(float *)(c->actor + 0x644) > 0.0f && !fmv && (rdf(c->frame + 0xAC) & 1)) {   /* 0.226: not the hidden cutscene doubles (fmv_*): invisible bullet sponges */
+                    *(u8 *)(c->actor + 0x694) = 1;
+                    static u32 nlv; if (nlv++ < 40) { put("NPC: hit spheres switched on for \""); putsafe(frame_name(c->frame), 24); put("\"\r\n"); }
+                }
+                {   /* 0.232: client crash in 0x576040 (sphere count 0x17E4C): the actor had been freed under me (scene change) */
+                    u32 sb2 = rdf(c->actor + 0x688), sn2 = rdf(c->actor + 0x690), bb2 = rdf(c->actor + 0x68C);
+                    if (rdf(c->actor + 0x68) == c->frame && sn2 < 64 && (!sn2 || (okp(sb2, sn2 * 4) && okp(bb2, sn2 * 4))))
+                        ((void(__attribute__((fastcall)) *)(u32))0x00576040u)(c->actor);
+                }
             }
         }
         g_npc_applied++;
@@ -2754,7 +3156,7 @@ static void rb_recv(void *buf, int len) {
     if (!m) return;
     /* 0.179: not during / right after a restart (0.178: the host's roadblock #5 renamed my old pool in the middle of my
        restart, then the scene reload: the client crashed). Kept; rb_replay_tick replays it 10 s later if needed. */
-    if (g_dark || g_restart_pending || (g_scene_t && GetTickCount() - g_scene_t < 10000)) {
+    if (g_dark || g_restart_pending || g_reload_t || (g_scene_t && GetTickCount() - g_scene_t < 10000)) {   /* 0.241: + g_reload_t (crash: roadblock applied while my Retry load was running) */
         g_rb_last = *pk; g_rb_lift_t = GetTickCount(); put("RB: host roadblock during my restart, kept for later\r\n"); return;
     }
     if (pk->seq != g_rb_seq + 1) { put("RB: host roadblock #"); putn(pk->seq); put(", mine at #"); putn(g_rb_seq); put(": numbering follows the host\r\n"); g_rb_seq = pk->seq - 1; }
@@ -2769,7 +3171,7 @@ static void rb_recv(void *buf, int len) {
    mission changed and the client is no longer dark. */
 static void rb_replay_tick(u32 now) {
     static u32 lm, tm;
-    if (g_role != 1 || !g_rb_last.seq || g_dark) return;
+    if (g_role != 1 || !g_rb_last.seq || g_dark || g_reload_t) return;
     u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m) return;
     if (m != lm) { lm = m; tm = now; }
     /* 0.154: 0.153 log: the client's Retry keeps the same mission object (no pointer change, no replay), but its pool
@@ -2813,6 +3215,54 @@ static void install_aa_hook(void) {
     u8 *p = (u8 *)0x005A77C0u;
     if (p[0] != 0x51 || p[1] != 0x53 || p[2] != 0x55 || p[3] != 0x56 || p[4] != 0x57) { put("add-actor log: unexpected bytes\r\n"); return; }
     put(detour(0x005A77C0u, 5, (void *)aa_stub) ? "add-actor log: installed\r\n" : "add-actor log: FAILED\r\n");
+}
+/* 0.233 diagnostic: who sets a detector running (zbrane wakes at ip 96 only for the host; 0.230's stack scan gave stale
+   values). 0x406DA0 (set state, refused when the state is 2) and 0x406DD0 (2 -> 0) rewritten here with the same effect,
+   logging type-5 actors' changes with the caller. */
+static void THISCALL st_set(u32 a, u32 st) {
+    u32 cur = *(u32 *)(a + 0x1C);
+    if (cur == 2 || cur == st) return;
+    if (*(u32 *)(a + 0x10) == 5) {
+        static u32 n; if (n++ < 300) { u32 f = *(u32 *)(a + 0x68); put("DETSTATE \""); putsafe(f && !IsBadReadPtr((void *)f, 0x104) ? frame_name(f) : "?", 31); put("\" "); putn(cur); put(" -> "); putn(st); put(" by "); putx((u32)__builtin_return_address(0)); put(" t="); putn(GetTickCount() - g_t0);
+            u32 ra = (u32)__builtin_return_address(0);
+            if ((ra == 0x0046E111u || ra == 0x0046E105u || ra == 0x0046E11Du) && g_1a_script && !IsBadReadPtr(g_1a_script, 0x48)) {
+                u32 ow = *(u32 *)(g_1a_script + 0x44), of = ow && !IsBadReadPtr((void *)ow, 0x70) ? *(u32 *)(ow + 0x68) : 0;
+                put(" from script of \""); putsafe(of && !IsBadReadPtr((void *)of, 0x104) ? frame_name(of) : "?", 31); put("\" ip="); putn(g_1a_ip);
+                /* the script that woke a sleeping detector: dump it once (which condition it waited for) */
+                static u8 *dumped[16]; static int nd;
+                int k = 0; for (; k < nd && dumped[k] != g_1a_script; k++) ;
+                if (cur == 1 && st == 0 && k == nd && nd < 16) {
+                    dumped[nd++] = g_1a_script;
+                    u32 b = *(u32 *)(g_1a_script + 0x10), e = *(u32 *)(g_1a_script + 0x14), cnt = (b && e > b) ? (e - b) / 8 : 0;
+                    put("\r\nWAKEDUMP "); putn(cnt); put(" commands");
+                    for (u32 i = 0; i < cnt && i < 300; i++) {
+                        if (IsBadReadPtr((void *)(b + i * 8), 8)) break;
+                        u32 o = *(u32 *)(b + i * 8), ar = *(u32 *)(b + i * 8 + 4);
+                        put("\r\nWD "); putn(i); put(" "); putx(o);
+                        if (ar && !IsBadReadPtr((void *)ar, 24)) { put(" "); const u8 *q = (const u8 *)ar; for (int j = 0; j < 24; j++) { const char *hx = "0123456789abcdef"; char t[3] = {hx[q[j] >> 4], hx[q[j] & 15], 0}; put(t); } put(" \""); putsafe((const char *)ar, 24); put("\""); }
+                    }
+                    flush();
+                }
+            }
+            put("\r\n"); }
+    }
+    u32 g = *(u32 *)0x0063788Cu; *(u8 *)(*(u32 *)(g + 0x24) + 0x10C) = 1;
+    *(u32 *)(a + 0x1C) = st;
+}
+static void THISCALL st_wake(u32 a) {
+    if (*(u32 *)(a + 0x1C) != 2) return;
+    if (*(u32 *)(a + 0x10) == 5) {
+        static u32 n; if (n++ < 300) { u32 f = *(u32 *)(a + 0x68); put("DETSTATE \""); putsafe(f && !IsBadReadPtr((void *)f, 0x104) ? frame_name(f) : "?", 31); put("\" 2 -> 0 by "); putx((u32)__builtin_return_address(0)); put(" t="); putn(GetTickCount() - g_t0); put("\r\n"); }
+    }
+    *(u32 *)(a + 0x1C) = 0;
+    u32 g = *(u32 *)0x0063788Cu; *(u8 *)(*(u32 *)(g + 0x24) + 0x10C) = 1;
+}
+static void install_state_hooks(void) {
+    const u8 *a = (const u8 *)0x00406DA0u, *b = (const u8 *)0x00406DD0u;
+    int oa = a[0] == 0x8B && a[1] == 0x41 && a[2] == 0x1C && a[3] == 0x83 && a[4] == 0xF8;
+    int ob = b[0] == 0x83 && b[1] == 0x79 && b[2] == 0x1C && b[3] == 0x02 && b[4] == 0x75;
+    if (oa && ob) { detour(0x00406DA0u, 5, (void *)st_set); detour(0x00406DD0u, 5, (void *)st_wake); put("DETSTATE hooks: installed\r\n"); }
+    else put("DETSTATE hooks: bytes differ, not installed\r\n");
 }
 static void install_menu_hook(void) {
     u8 *p = (u8 *)0x005EBA40u;
@@ -2931,9 +3381,27 @@ static void item_ghost(u32 it) {
 }
 static u32 g_taken_ids[32], g_ntaken, g_ghost_now;   /* host: shared ids the client took (their successors are ghosted and removed) */
 static int id_taken(u32 id) { for (u32 i = 0; i < g_ntaken; i++) if (g_taken_ids[i] == id) return 1; return 0; }
+/* 0.225: the sector a mirrored ground weapon goes under. 0.224 and before: always the scene's primary sector, and inside a
+   building (parking lot halls) the indoor sectors are drawn, not the primary one: the mirrors were built but never seen.
+   Now the sector of the nearest human (the one who dropped it), else of my Tommy, else the primary sector. */
+static u32 item_sector_for(const float *p, u32 dflt) {
+    u32 best = 0; float bd = 64.0f;
+    for (u32 i = 0; i < g_nc_n; i++) {
+        u32 f = g_nc[i].frame; if (!okp(f, 0x130)) continue;
+        float *w = (float *)(f + 0x40), dx = w[0] - p[0], dy = w[1] - p[1], dz = w[2] - p[2], d = dx * dx + dy * dy + dz * dz;
+        u32 par = rdf(f + 0x120);
+        if (d < bd && okp(par, 0x130)) { bd = d; best = par; }
+    }
+    if (!best) {
+        u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0, mf = me ? rdf(me + 0x68) : 0;
+        if (okp(mf, 0x130)) { float *w = (float *)(mf + 0x40), dx = w[0] - p[0], dz = w[2] - p[2]; u32 par = rdf(mf + 0x120); if (dx * dx + dz * dz < 1600.0f && okp(par, 0x130)) best = par; }
+    }
+    return best ? best : dflt;
+}
 static u32 item_spawn(u32 m, item_ent *e) {
     u32 g = rdf(0x0063788Cu), scene = g ? rdf(g + 0x10) : 0, sec = scene ? rdf(scene + 0x210) : 0, drv = rd(I3D_DRIVER);
     if (!m || !sec || !drv) return 0;
+    sec = item_sector_for(e->pos, sec);
     u32 f = ((create_frame_t)vfn(drv, 0x50))(drv, 9);
     if (!f) return 0;
     if (((load_model_t)FN_LOAD_MODEL)(MODEL_CACHE, f, e->model, 0, 0, 0, 0) != 0) { put("ITEM: model load failed\r\n"); return 0; }
@@ -3043,6 +3511,7 @@ static int g_def_allow; static u32 g_def_blocked; u32 g_def_block_now;
 static int rc_fed(u32 car);
 void deform_check(u32 sim) {   /* called from the stubs: block damage for stream-fed cars */
     g_def_block_now = 0;
+    { extern int g_pcd_block; if (g_pcd_block) { g_def_block_now = 1; return; } }
     if (g_def_allow || !sim) return;
     if (rc_fed(sim - 0x70)) { g_def_block_now = 1; g_def_blocked++; }
 }
@@ -3062,11 +3531,13 @@ __attribute__((naked)) static void deform_stub(void) {   /* 0x4D5610: thiscall(s
         "xorl %eax, %eax\n\t"
         "ret $0x18\n\t");
 }
+int g_pcd_glass;   /* 0.266: a parked-car load is running: no glass breaking (it re-broke the broken ones every load) */
+void glass_check(u32 sim) { deform_check(sim); if (g_pcd_glass) g_def_block_now = 1; }
 __attribute__((naked)) static void glass_stub(void) {   /* 0x4D6670: thiscall(sim, part, impulse*), ret 8 */
     __asm__ volatile(
         "pushal\n\t"
         "pushl %ecx\n\t"
-        "call _deform_check\n\t"
+        "call _glass_check\n\t"
         "addl $4, %esp\n\t"
         "popal\n\t"
         "cmpl $0, _g_def_block_now\n\t"
@@ -3344,8 +3815,12 @@ static void car_extras_move(int i, const float *q) {
    +3 = car+0x20F4 (passed to 0x429580: 1 = take the door points off), +0x23 = car+0x21C0 (registered points mask). */
 typedef struct { u32 magic, seq, epoch, hash, len; u8 d[9000]; } pkt_cars;   /* 0.186: 9000 (the raw car diag is 0x221C) */
 static u32 g_cars_tx, g_cars_bad;
+static u32 g_st_car;   /* 0.268: tentative, defined below */
 static void car_state_send(u32 car, u32 hash, u32 epoch) {
     static pkt_cars c; static u32 seq, logged;
+    /* 0.268: host crash at F3 Retry right after getting out of a traffic car: the 2.5 s "after I got out" sends ran on
+       the car the reload had just freed (vtable 0: call [eax+0x58]) */
+    if (!okp(car, 0x2300) || rdf(car) != 0x00623618u || rdf(car + 0x10) != 4) { g_st_car = 0; return; }
     u32 sz = ((u32(THISCALL *)(u32))vfn(car, 0x58))(car);
     if (!sz || sz > sizeof(c.d)) { if (g_cars_bad++ < 5) { put("CARS: save size "); putn(sz); put(" too big\r\n"); } return; }
     u8 *p = c.d;
@@ -4241,8 +4716,6 @@ static void install_hud_hook(void) {
         call_site(0x005BD8E8u, 5, (void *)hud_stub); put("HUD: draw hook installed\r\n");
     } else put("HUD: draw hook NOT installed (bytes)\r\n");
 }
-typedef struct { u32 magic; u8 waiting, playing, skipwant, pad; u32 pad2, pad3; } pkt_cs;   /* 0.157: 16 bytes: net_tick drops packets under 12 bytes (0.156: both sides waited for ever) */
-static pkt_cs g_cs_peer; static u32 g_cs_peer_busy_t, g_cs_peer_skip_t; static u32 g_cs_peer_t, g_cs_wait_t, g_cs_skipwant, g_cs_autoskip, g_cs_hold_last;
 static int cs_playing(void) { return ((u8(THISCALL *)(u32))0x0059E2D0u)(0x00647900u) != 0; }
 static void cs_recv(void *buf, int len) {
     if (len != (int)sizeof(pkt_cs)) return;
@@ -4253,40 +4726,276 @@ static void cs_recv(void *buf, int len) {
     g_cs_peer = *pk; g_cs_peer_t = GetTickCount();
     if ((pk->pad3 & 0xFF000000u) == 0xC1000000u) { g_peer_hp = pk->pad3 & 0x1FFFFu; g_peer_hp_t = g_cs_peer_t; }   /* 0.214 */
     if (pk->playing || pk->waiting) g_cs_peer_busy_t = g_cs_peer_t;
-    if (pk->skipwant) g_cs_peer_skip_t = g_cs_peer_t;
+    if (pk->skipwant) { g_cs_peer_skip_t = g_cs_peer_t; g_cs_peer_skip_id = pk->csid; }   /* 0.255: the vote is for this cutscene */
 }
 static u32 g_csz_t, g_csz_last, g_csz_dist, g_cs_end_t;   /* 0.218 */
+static u32 g_csz_seen, g_csz_show; static float g_csz_anchor[3];   /* 0.230 */
+/* 0.219: a mid-mission scene change waits for both players. 0.218 held RECLOADFULL, but by then the script had already
+   faded to black (ZATMYSE 0xEA, first arg 1 = to black), locked the players and the client had replayed it: nobody could
+   move, a deadlock (taxi mission, detector_konec: ZATMYSE, traffic off, CAR_BREAKMOTOR, ACTOR_SETPLACEMENT, ...,
+   LOADDIFFERENCES, RECLOADFULL). Now the host holds the fade itself (WAIT path, the game runs on) until the client is
+   within 10 m: 15 s+ into the mission, 20 s+ after the last cutscene, the client heard from and not in a cutscene, my
+   player alive. */
+/* 0.229: a checkpoint reached by the client first. DETECTOR_INRANGE (op 0x1D, handler 0x433D10, not seen by the base hook)
+   zeroes var[idx] (+0x48 floats, +0x4C count) and adds 1 for each player-like actor of mission+0xEC within r of the
+   detector frame ([script-8]+0x40) whose behaviour ANDs with the mask (+0x68). The proxy did not count (client first at
+   detector_zbrane: nothing happened). The IF right after it reads the count: here, before that IF runs, the client counts
+   when it stands within r (its streamed position), the detector looks for the player (mask bit 1), and the count is short
+   of what the host's own Tommy plus the client would give. Then the script goes on as when the host gets there first and
+   its fade waits (csz_hold) with the checkpoint text until both are within 10 m. */
+static void det_proxy_fix(u8 *script, u32 *instr) {
+    u32 *pv = instr - 2;
+    if (IsBadReadPtr(pv, 8) || pv[0] != 0x1D || !okp(pv[1], 8)) return;
+    u32 now = GetTickCount();
+    /* 0.266: both players in range counted 2 (my Tommy + the proxy, behaviour 1 like Tommy), and scripts test "= 1":
+       Molotov Party "prijezd k baru" (detector_inrange 0,50 / if flt[0]=1) never fired with the client beside me, so
+       no bar autosave, no damage bars on Morello's cars, the mission stood still. The two players count as one player,
+       as in the single-player game. */
+    {
+        u32 idx = rd(pv[1]); float r = *(float *)(pv[1] + 4);
+        u32 vars = rd((u32)script + 0x48), nv = rd((u32)script + 0x4C), mask = rd((u32)script + 0x68), fr = rd((u32)script - 8);
+        if (idx < nv && okp(vars + idx * 4, 4) && okp(fr + 0x40, 12) && r > 0.0f && r < 1000.0f && (mask & 1u) && g_proxy && okp(g_proxy, 0x70)) {
+            float *d = (float *)(fr + 0x40), *v = (float *)(vars + idx * 4);
+            float *me = player_pos(); u32 pf = rdf(g_proxy + 0x68);
+            int hin = 0, pin = 0;
+            if (me) { float a = me[0] - d[0], b = me[1] - d[1], c = me[2] - d[2]; hin = a * a + b * b + c * c < r * r; }
+            if (okp(pf, 0x50)) { float *q = (float *)(pf + 0x40); float a = q[0] - d[0], b = q[1] - d[1], c = q[2] - d[2]; pin = a * a + b * b + c * c < r * r; }
+            if (hin && pin && *v >= 2.0f) {
+                *v -= 1.0f;
+                static u32 lg2, nl2; if (now - lg2 > 3000 && nl2 < 40) { lg2 = now; nl2++; put("DETFIX: \""); putsafe(frame_name(fr), 31); put("\" both players in range: counted once (var"); putn(idx); put(" -> "); putf(*v); put(")\r\n"); }
+                return;
+            }
+        }
+    }
+    if (!g_rx || now - g_tb > 3000 || !g_peer_hp_t || now - g_peer_hp_t > 3000 || !(g_peer_hp & 0x10000u)) return;   /* client in play, alive */
+    if (!g_epoch_t || now - g_epoch_t < 15000) return;   /* 0.234: not right after a (re)start or Retry: the client's old position */
+    u32 idx = rd(pv[1]); float r = *(float *)(pv[1] + 4);
+    u32 vars = rd((u32)script + 0x48), nv = rd((u32)script + 0x4C), mask = rd((u32)script + 0x68);
+    u32 fr = rd((u32)script - 8);
+    if (idx >= nv || !okp(vars + idx * 4, 4) || !okp(fr + 0x40, 12) || !(r > 0.0f && r < 1000.0f)) return;
+    float *d = (float *)(fr + 0x40), *v = (float *)(vars + idx * 4);
+    float x = g_rpos[0] - d[0], y = g_rpos[1] - d[1], z = g_rpos[2] - d[2];
+    float cd2 = x * x + y * y + z * z;
+    if (cd2 >= r * r) return;
+    static u32 lg, nlog;
+    if (!(mask & 1u)) {
+        if (now - lg > 3000 && nlog < 40) { lg = now; nlog++; put("DETFIX: client in range of \""); putsafe(frame_name(fr), 31); put("\" but its mask "); putx(mask); put(" does not take the player\r\n"); }
+        return;
+    }
+    float *me = player_pos(); int hin = 0;
+    if (me) { float a = me[0] - d[0], b = me[1] - d[1], c = me[2] - d[2]; hin = a * a + b * b + c * c < r * r; }
+    float want = 1.0f;   /* 0.266: one player, as in the single-player game (was 2 with the host in range too) */
+    if (*v >= want) return;
+    if (now - lg > 3000 && nlog < 40) {
+        lg = now; nlog++;
+        put("DETFIX: \""); putsafe(frame_name(fr), 31); put("\" r="); putf(r); put(" var"); putn(idx); put("="); putf(*v);
+        put(" -> client counted (host "); put(hin ? "in" : "out"); put(", mask "); putx(mask);
+        if (g_proxy) { put(", proxy beh "); putx(rdf(g_proxy + 0x5FC)); }
+        put(")\r\n");
+    }
+    *v += 1.0f;
+    g_detfix_t = now; g_detfix_script = script; g_detfix_trace = 60;
+}
+/* 0.231: the checkpoint itself. A detector that waits for the player (op 0x21, +0xDE; or op 0x15A event mode, +0xDF) builds
+   collision volumes from its frame (0x4330B0): +0x118 list, +0x124 count; each 0x48-byte volume: +0 type 0x40, +0x10 world
+   centre, +0x1C radius, +0x24 box min, +0x30 box max (frame space, scaled), +0x3C world matrix, +0x40 inverse, +0x44 the
+   detector. Only the host's Tommy moving through physics touches them (0x5CBED0 -> the detector's vtable +0x7C = 0x433020,
+   which wakes it): the client (proxy, placed by hand) never did. Host, every 100 ms: if the client stands in such a box,
+   call the detector's +0x7C the same way. The box (last seen) is also the zone the fade waits for both players in. */
+typedef struct { u32 det; float inv[16], mn[3], mx[3], c[3]; u32 t; int inside; } detvol;
+static detvol g_dv[32]; static int g_ndv; static detvol *g_csz_box; static u32 g_csz_area;
+static int box_in(const detvol *v, const float *p, float m) {
+    float y = p[1] + 0.9f;   /* the body's middle, not the feet */
+    float lx = p[0] * v->inv[0] + y * v->inv[4] + p[2] * v->inv[8] + v->inv[12];
+    float ly = p[0] * v->inv[1] + y * v->inv[5] + p[2] * v->inv[9] + v->inv[13];
+    float lz = p[0] * v->inv[2] + y * v->inv[6] + p[2] * v->inv[10] + v->inv[14];
+    return lx > v->mn[0] - m && lx < v->mx[0] + m && ly > v->mn[1] - m - 0.9f && ly < v->mx[1] + m + 0.9f && lz > v->mn[2] - m && lz < v->mx[2] + m;
+}
+static detvol *dv_find(u32 det) { for (int i = 0; i < g_ndv; i++) if (g_dv[i].det == det) return &g_dv[i]; return 0; }
+/* 0.232: 0.231 log: zbrane never had +0xDE/+0xDF volumes. It sleeps with ACT_SETSTATE(self, 2) = actor state +0x1C 1
+   (0x46E0B8: arg 0 -> state 2 off, 1 -> 0 running, 2 -> 1 asleep) and the collision code (0x5CC025) sets it running when
+   the host's Tommy touches the detector's own frame box. So: a detector asleep (state 1) whose frame box the client stands
+   in is set running the same way (0x406DA0(0), what ACT_SETSTATE(det, 1) does). Frame box: type 6 frames +0x140 (min,
+   max), others the bound volume +0xB0, in frame space; world matrix at frame +0x10 (translation +0x40). */
+static int frame_box(u32 f, detvol *v) {
+    if (!okp(f, 0x160)) return 0;
+    const float *bx;
+    if (rdf(f + 0x110) == 6) bx = (const float *)(f + 0x140);
+    else { if (!(rdf(f + 0xAC) & 0x40)) return 0; bx = (const float *)(f + 0xB0); }
+    const float *w = (const float *)(f + 0x10);
+    float a = w[0], b = w[1], c = w[2], d = w[4], e = w[5], g = w[6], h = w[8], i = w[9], k = w[10];
+    float det = a * (e * k - g * i) - b * (d * k - g * h) + c * (d * i - e * h);
+    if (det > -1e-6f && det < 1e-6f) return 0;
+    float r = 1.0f / det;   /* inverse of the 3x3 rows (row vectors: world = local * M + T) */
+    float m[9] = { (e * k - g * i) * r, (c * i - b * k) * r, (b * g - c * e) * r,
+                   (g * h - d * k) * r, (a * k - c * h) * r, (c * d - a * g) * r,
+                   (d * i - e * h) * r, (b * h - a * i) * r, (a * e - b * d) * r };
+    for (int q = 0; q < 16; q++) v->inv[q] = 0.0f;
+    v->inv[0] = m[0]; v->inv[1] = m[1]; v->inv[2] = m[2];
+    v->inv[4] = m[3]; v->inv[5] = m[4]; v->inv[6] = m[5];
+    v->inv[8] = m[6]; v->inv[9] = m[7]; v->inv[10] = m[8];
+    float tx = w[12], ty = w[13], tz = w[14];
+    v->inv[12] = -(tx * m[0] + ty * m[3] + tz * m[6]);
+    v->inv[13] = -(tx * m[1] + ty * m[4] + tz * m[7]);
+    v->inv[14] = -(tx * m[2] + ty * m[5] + tz * m[8]);
+    v->inv[15] = 1.0f;
+    for (int q = 0; q < 3; q++) { v->mn[q] = bx[q]; v->mx[q] = bx[3 + q]; }
+    if (!(v->mx[0] > v->mn[0] && v->mx[1] > v->mn[1] && v->mx[2] > v->mn[2])) return 0;
+    float cl[3] = { (v->mn[0] + v->mx[0]) * 0.5f, (v->mn[1] + v->mx[1]) * 0.5f, (v->mn[2] + v->mx[2]) * 0.5f };
+    for (int q = 0; q < 3; q++) v->c[q] = cl[0] * w[q] + cl[1] * w[4 + q] + cl[2] * w[8 + q] + w[12 + q];
+    return 1;
+}
+static void det_vol_tick(u32 now) {
+    static u32 last, mis;
+    if (now - last < 100) return;
+    last = now;
+    u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0;
+    if (m != mis) { mis = m; g_ndv = 0; }
+    int peer_ok = g_rx && now - g_tb < 3000 && g_peer_hp_t && now - g_peer_hp_t < 3000 && (g_peer_hp & 0x10000u);
+    u32 acts[512], n = npc_list_game(m, acts, 512);
+    for (u32 i = 0; i < n; i++) {
+        u32 d = acts[i];
+        if (!okp(d, 0x128) || rdf(d + 0x10) != 5) continue;
+        u32 st = rdf(d + 0x1C), f = rdf(d + 0x68);
+        const char *dn = frame_name(f);
+        if (!(dn[0] == 'd' && dn[1] == 'e' && dn[2] == 't')) continue;   /* 0.233: detectors only (not the radio / medkits) */
+        {   /* 0.233 diagnostic: where each detector stands (its frame) */
+            static u32 seen[96], ns, nl, smis;
+            if (smis != m) { smis = m; ns = 0; }
+            u32 q = 0; for (; q < ns && seen[q] != d; q++) ;
+            if (q == ns && ns < 96 && nl < 300) { seen[ns++] = d; nl++; put("DETPOS ""); putsafe(dn, 31); put("" frame "); putf(*(float *)(f + 0x40)); put(" "); putf(*(float *)(f + 0x44)); put(" "); putf(*(float *)(f + 0x48)); put(" type "); putn(rdf(f + 0x110)); put(" state "); putn(st); put("\r\n"); }
+        }
+        detvol *v = dv_find(d);
+        if (st != 1) { if (v) v->inside = 0; continue; }
+        detvol tmp;
+        if (!frame_box(f, &tmp)) continue;
+        if (!v) {
+            if (g_ndv >= 32) continue;
+            v = &g_dv[g_ndv++]; v->det = d; v->inside = 0;
+            static u32 nb; if (nb++ < 60) { put("DETBOX \""); putsafe(frame_name(f), 31); put("\" asleep, box centre "); putf(tmp.c[0]); put(" "); putf(tmp.c[1]); put(" "); putf(tmp.c[2]);
+                put(" size "); putf(tmp.mx[0] - tmp.mn[0]); put(" "); putf(tmp.mx[1] - tmp.mn[1]); put(" "); putf(tmp.mx[2] - tmp.mn[2]); put(" type "); putn(rdf(f + 0x110)); put("\r\n"); }
+        }
+        { u32 dd = v->det; int ins = v->inside; *v = tmp; v->det = dd; v->inside = ins; v->t = now; }
+        int in = peer_ok && box_in(v, g_rpos, 0.4f);
+        if (in && !v->inside) {
+            static u32 nlog;
+            if (nlog++ < 60) { put("DETVOL: the client is in the box of \""); putsafe(frame_name(f), 31); put("\" (asleep) at "); putf(g_rpos[0]); put(" "); putf(g_rpos[1]); put(" "); putf(g_rpos[2]); put(" (not woken)\r\n"); }
+            /* 0.234: no longer woken here: on a Retry the client's old position woke the bottom-floor detectors and the
+               mission jumped ahead. All detector wakes are ACT_SETSTATE from scripts (DETSTATE: 0x46E111), not touches. */
+        }
+        v->inside = in;
+    }
+}
+/* 0.235: the parking-lot checkpoint (0.234 WAKEDUMP): detector_prestrelka loops FRM_GETWORLDPOS(frame 1 -> flt[1..3]),
+   ISPOINTINAREA (op 0x143, 0x47759F: args point var, area frame index (type 0xE), result var; the frame's vtable +0x5C
+   tests a point), IF result -> ACT_SETSTATE(zbrane, 1) wakes the scene. Frame 1 is the host's own player/camera, so the
+   client never counted. Before that IF: if the host is not in the area but the (alive, fresh) client is, set the result to
+   1. The area that went true (for either) is remembered: the fade waits for both players inside it. */
+static int area_has(u32 fr, const float *p) {
+    if (!okp(fr, 0x160) || !okp(rdf(fr), 0x60)) return 0;
+    float q[3] = { p[0], p[1], p[2] };
+    if (((u8(WINAPI *)(u32, float *))vfn(fr, 0x5C))(fr, q) & 0xFF) return 1;   /* 0.236: stdcall (frame, point) on the stack, as 0x47761D calls it */
+    q[1] = p[1] + 1.0f;
+    return (((u8(WINAPI *)(u32, float *))vfn(fr, 0x5C))(fr, q) & 0xFF) != 0;
+}
+static void area_fix(u8 *script, u32 *instr) {
+    u32 *pv = instr - 2;
+    if (IsBadReadPtr(pv, 8) || pv[0] != 0x143 || !okp(pv[1], 12)) return;
+    u32 now = GetTickCount();
+    u32 ri = rd(pv[1] + 8), fi = rd(pv[1] + 4);
+    u32 vars = rd((u32)script + 0x48), nv = rd((u32)script + 0x4C), frs = rd((u32)script + 0x50), nf = rd((u32)script + 0x54);
+    if (ri >= nv || fi >= nf || !okp(vars + ri * 4, 4) || !okp(frs + fi * 4, 4)) return;
+    u32 fr = rd(frs + fi * 4), pi = rd(pv[1]);
+    float *v = (float *)(vars + ri * 4);
+    {   /* only when the point tested is the host's own player (or camera next to him), not a car / NPC check */
+        float *me = player_pos();
+        if (pi + 2 >= nv || !me) return;
+        float *pt = (float *)(vars + pi * 4), dx = pt[0] - me[0], dy = pt[1] - me[1], dz = pt[2] - me[2];
+        if (dx * dx + dy * dy + dz * dz > 36.0f) return;
+    }
+    if (*v != 0.0f) { g_area_fr = fr; g_area_t = now; return; }   /* the host is in it */
+    if (!g_rx || now - g_tb > 3000 || !g_peer_hp_t || now - g_peer_hp_t > 3000 || !(g_peer_hp & 0x10000u)) return;
+    if (!g_epoch_t || now - g_epoch_t < 15000) return;   /* not from the client's old position right after a (re)start */
+    if (!area_has(fr, g_rpos)) return;
+    *v = 1.0f; g_area_fr = fr; g_area_t = now; g_detfix_t = now;
+    static u32 nlog;
+    if (nlog++ < 40) {
+        u32 ow = rd((u32)script + 0x44), of = ow ? rd(ow + 0x68) : 0;
+        put("AREAFIX: the client is in area \""); putsafe(frame_name(fr), 31); put("\" of \""); putsafe(of ? frame_name(of) : "?", 31); put("\" at ");
+        putf(g_rpos[0]); put(" "); putf(g_rpos[1]); put(" "); putf(g_rpos[2]); put(": counted\r\n");
+    }
+}
+static int csz_hold(u8 *script) {
+    if (g_sock == 0xFFFFFFFFu) return 0;
+    u32 now = GetTickCount();
+    int fresh = g_cs_peer_t && now - g_cs_peer_t < 1000;
+    if (g_role == 0) {
+        float *me = player_pos();
+        int pfresh = g_rx && now - g_tb < 3000, busy = fresh && (g_cs_peer.waiting || g_cs_peer.playing);
+        if (g_csz_seen && now - g_csz_seen > 2000) { g_csz_t = 0; g_csz_seen = 0; g_csz_show = 0; }
+        u32 gg = rd(0x0063788Cu), mm = gg ? rd(gg + 0x24) : 0, pl = mm ? rd(mm + 0xE4) : 0;
+        int alive = pl && !IsBadReadPtr((void *)pl, 0x660) && *(float *)(pl + 0x644) > 0.0f;
+        if (me && alive && pfresh && !busy && g_mission_t_any && now - g_mission_t_any > 10000 && (!g_cs_end_t || now - g_cs_end_t > 5000)) {
+            /* 0.230: both must be at the checkpoint itself (the spot where the fade was reached), not merely next to each
+               other: the host walked from the checkpoint to the client 100 m away and the scene started there. */
+            if (!g_csz_t) {
+                /* 0.231: the zone is the checkpoint's own box when the fading script's detector has one (seen in the
+                   last 2 minutes), otherwise a 6 m circle round whoever set it off */
+                u32 owner = script ? rd((u32)script + 0x44) : 0;
+                detvol *dv = owner ? dv_find(owner) : 0;
+                g_csz_box = (dv && now - dv->t < 120000) ? dv : 0;
+                g_csz_area = (g_area_fr && now - g_area_t < 10000 && okp(g_area_fr, 0x160)) ? g_area_fr : 0;   /* 0.235: the checkpoint's own area */
+                if (g_csz_area) g_csz_box = 0;
+                int cl = g_detfix_t && now - g_detfix_t < 5000;   /* the client set it off */
+                float *src = g_csz_box ? g_csz_box->c : cl ? g_rpos : me;
+                g_csz_anchor[0] = src[0]; g_csz_anchor[1] = src[1]; g_csz_anchor[2] = src[2];
+            }
+            float hx = me[0] - g_csz_anchor[0], hy = me[1] - g_csz_anchor[1], hz = me[2] - g_csz_anchor[2];
+            float cx = g_rpos[0] - g_csz_anchor[0], cy = g_rpos[1] - g_csz_anchor[1], cz = g_rpos[2] - g_csz_anchor[2];
+            float hd2 = hx * hx + hy * hy + hz * hz, cd2 = cx * cx + cy * cy + cz * cz;
+            float dx = me[0] - g_rpos[0], dy = me[1] - g_rpos[1], dz = me[2] - g_rpos[2];
+            g_csz_dist = (u32)x87_sqrt(dx * dx + dy * dy + dz * dz);
+            int hin, cin, hnear, cnear;
+            if (g_csz_area) { hin = area_has(g_csz_area, me); cin = area_has(g_csz_area, g_rpos); hnear = hin; cnear = cin; }
+            else if (g_csz_box) { hin = box_in(g_csz_box, me, 1.5f); cin = box_in(g_csz_box, g_rpos, 1.5f); hnear = hin; cnear = cin; }
+            else { hin = hd2 < 6.0f * 6.0f; cin = cd2 < 6.0f * 6.0f; hnear = hin; cnear = cin; }   /* 0.233: the text only where it counts */
+            if (!hin || !cin) {
+                if (!g_csz_t) { g_csz_t = now; put("CSZONE: scene fade reached at "); putf(g_csz_anchor[0]); put(" "); putf(g_csz_anchor[1]); put(" "); putf(g_csz_anchor[2]); put(", host "); putn((u32)x87_sqrt(hd2)); put(" m / client "); putn((u32)x87_sqrt(cd2)); put(" m from it"); put(g_csz_area ? " (the area \"" : g_csz_box ? " (its detector box)" : " (6 m circle)"); if (g_csz_area) { putsafe(frame_name(g_csz_area), 31); put("\")"); } put(": waiting until both are in it\r\n"); }
+                { static u32 lt; if (now - lt > 5000) { lt = now; put("CSZONE: still waiting, host "); putn((u32)x87_sqrt(hd2)); put(" m / client "); putn((u32)x87_sqrt(cd2)); put(" m from the checkpoint\r\n"); } }
+                g_csz_seen = now;
+                g_csz_show = hnear || cnear;   /* the text only while someone is at the checkpoint */
+                if (g_csz_show) g_csz_last = now;
+                return 1;
+            }
+            if (g_csz_t) { put("CSZONE: both players at the checkpoint after "); putn(now - g_csz_t); put(" ms\r\n"); g_csz_t = 0; g_csz_last = 0; g_csz_seen = 0; g_csz_show = 0; }
+        } else if (g_csz_t) { put("CSZONE: going on (the other player is not in play)\r\n"); g_csz_t = 0; g_csz_last = 0; g_csz_seen = 0; g_csz_show = 0; }
+    }
+    return 0;
+}
 static int cs_hold(u32 op) {
     if (g_role < 0 || g_sock == 0xFFFFFFFFu) return 0;   /* 0.158: no lobby choice / no network: never hold */
     u32 now = GetTickCount();
     int fresh = g_cs_peer_t && now - g_cs_peer_t < 1000;
-    /* 0.218: a cutscene in the middle of a mission (15 s after the mission began, 20 s after the last cutscene): the host
-       waits until the client is within 10 m (like the garage exit), the game keeps running, both see why. Only while the
-       client is heard from and not itself in a cutscene. */
-    if (g_role == 0) {
-        float *me = player_pos();
-        int pfresh = g_rx && now - g_tb < 3000, busy = fresh && (g_cs_peer.waiting || g_cs_peer.playing);
-        if (g_csz_last && now - g_csz_last > 2000) g_csz_t = 0;
-        if (me && pfresh && !busy && g_mission_t_any && now - g_mission_t_any > 15000 && (!g_cs_end_t || now - g_cs_end_t > 20000)) {
-            float dx = me[0] - g_rpos[0], dy = me[1] - g_rpos[1], dz = me[2] - g_rpos[2], d2 = dx * dx + dy * dy + dz * dz;
-            g_csz_dist = (u32)x87_sqrt(d2);
-            if (d2 > 10.0f * 10.0f) {
-                if (!g_csz_t) { g_csz_t = now; put("CSZONE: cutscene reached, the players are "); putn(g_csz_dist); put(" m apart: waiting until both are within 10 m\r\n"); }
-                { static u32 lt; if (now - lt > 5000) { lt = now; put("CSZONE: still waiting, "); putn(g_csz_dist); put(" m apart\r\n"); } }
-                g_csz_last = now;
-                return 1;
-            }
-            if (g_csz_t) { put("CSZONE: both players here ("); putn(g_csz_dist); put(" m) after "); putn(now - g_csz_t); put(" ms\r\n"); g_csz_t = 0; g_csz_last = 0; }
-        } else if (g_csz_t) { put("CSZONE: going on (the other player is not in play)\r\n"); g_csz_t = 0; g_csz_last = 0; }
-    }
     if (g_cs_hold_last && now - g_cs_hold_last > 2000) g_cs_wait_t = 0;   /* a new wait */
     g_cs_hold_last = now;
     if (!g_cs_wait_t) { g_cs_wait_t = now; put("CUTSCENE: my script reached "); put(op == 45 ? "RECLOADFULL" : "RECLOAD"); put(", waiting for the other player\r\n"); }
     const char *why = 0;
-    if (fresh && (g_cs_peer.waiting || g_cs_peer.playing)) why = "the other player is ready";
+    /* 0.244: new game: the client skipped the intro alone, loaded the first mission and reached its first cutscene while
+       the host was still in the intro cutscene; "the other player is ready" (host playing) let it start: the client ran a
+       whole scene ahead. Ready only when the other player is at / in the same cutscene file. */
+    int same = !g_cs_peer.csid || !g_cs_id || g_cs_peer.csid == g_cs_id;
+    if (fresh && (g_cs_peer.waiting || g_cs_peer.playing) && !same) {
+        static u32 lg; if (now - lg > 5000) { lg = now; put("CUTSCENE: the other player is in another cutscene, waiting\r\n"); }
+        if (now - g_cs_wait_t < 120000) { g_ovl_text = g_role == 0 ? "Waiting for the client..." : "Waiting for the host..."; g_ovl_cs = 1;
+            { MSG_ msg; int k = 0; while (k++ < 50 && PeekMessageA(&msg, 0, 0, 0, 1)) { if (msg.msg == 0x0012) break; TranslateMessage(&msg); DispatchMessageA(&msg); } }
+            Sleep(15); return 1; }
+        why = "2 minutes in different cutscenes, going on alone";
+    }
+    else if (fresh && (g_cs_peer.waiting || g_cs_peer.playing)) why = "the other player is ready";
     /* 0.173: after a Retry the client's scripts are frozen (it follows my effects): it never reaches its own RECLOADFULL,
        it plays mine when the effect comes. 0.172: the host waited at "Waiting for the client..." for ever */
     else if (g_role == 0 && fresh && g_cs_peer.pad) why = "the client follows my script";
+    else if (g_role == 0 && !fresh && (!g_tb || now - g_tb > 20000) && now - g_cs_wait_t >= 3000) why = "the client is gone (nothing heard for 20 s), going on alone";   /* 0.244: 5 s -> 20 s (the client was still loading the new game) */   /* 0.219 */
     else if (g_role == 0 && now - g_cs_wait_t >= 60000) why = "60 s without the client, going on alone";
     else if (g_role == 1 && fresh && !g_cs_peer.waiting && !g_cs_peer.playing && now - g_cs_wait_t >= 1500) { why = "the host is already playing: my cutscene will be skipped"; g_cs_autoskip = 1; }
     else if (g_role == 1 && !fresh && now - g_cs_wait_t >= 60000) why = "60 s without the host, going on alone";
@@ -4313,6 +5022,13 @@ void __attribute__((cdecl)) cs_frame(void) {
     u32 now = GetTickCount();
     if (g_sock != 0xFFFFFFFFu && g_role >= 0 && now - g_tick_t > 200 && now - g_net_rx_t >= 30) net_rx(now);
     cs_tick(now);
+    /* 0.221: no script command for a while (a replayed cutscene, skipped: the game waits for RECUNLOAD and runs no
+       script until then; 0.220 log: 60 s without a single command, the host's RECUNLOAD and the rest stuck in my queue,
+       the picture frozen on the cutscene camera, the window "not responding"). Apply the host's effects from the frame. */
+    if (g_role == 1 && g_replay_on && !g_replaying && now - g_tick_t > 300 && g_eq_tail != g_eq_head) {
+        static u32 lg; if (now - lg > 5000) { lg = now; put("EFX: no script command for "); putn(now - g_tick_t); put(" ms, applying the host's effects from the frame\r\n"); }
+        eff_apply_queue();
+    }
 }
 __attribute__((naked)) static void frame_stub(void) {   /* at 0x5BE8EF: mov ecx,0x647900; mov edx,[esp+0x10] (9 bytes) */
     __asm__ volatile("pushal\n\t" "call _cs_frame\n\t" "popal\n\t" "movl $0x00647900, %ecx\n\t" "movl 0x10(%esp), %edx\n\t"
@@ -4440,28 +5156,38 @@ static void cs_tick(u32 now) {
            0.168 skipped alone in the gap between two of them (the host went on to the next mission and crashed) */
         int ingame = fresh && !g_cs_peer.playing && !g_cs_peer.waiting && now - g_cs_peer_busy_t > 5000;
         int gone = !g_cs_peer_t || now - g_cs_peer_t > 10000;
-        if ((fresh && (g_cs_peer.skipwant || now - g_cs_peer_skip_t < 2500)) || ingame || gone) {   /* 0.171: the other side may already have skipped (it saw my vote first) */
+        /* 0.255: Molotov Party opens with record03a/b/c in a row: a skip vote from the previous cutscene (still inside the
+           2.5 s window, or the last packet's flag) counted for the next one: one side skipped alone, the other went on
+           watching (and waited at the next RECLOADFULL "in another cutscene"). A vote now counts only when it was given for
+           the cutscene I am playing (same file hash), or when either id is unknown (0). */
+        int same = !g_cs_id || !g_cs_peer_skip_id || g_cs_peer_skip_id == g_cs_id;
+        int pvote = same && (g_cs_peer.skipwant || now - g_cs_peer_skip_t < 2500);
+        if ((fresh && pvote) || ingame || gone) {   /* 0.171: the other side may already have skipped (it saw my vote first) */
             put("CUTSCENE: skipped ("); put(gone ? "no other player" : ingame ? "the other player is not in a cutscene" : "both pressed skip"); put(")\r\n");
             /* 0.173: tell the other side at once that I voted too (0.172: my vote was cleared before it went out, the other
                side only went on after its 5 s "not in a cutscene" rule: the 3 s lag) */
-            if (g_sock != 0xFFFFFFFFu) { pkt_cs v = { CS_MAGIC, 0, 1, 1, 0, 0, 0 }; for (int k = 0; k < 3; k++) sendto(g_sock, (const char *)&v, sizeof(v), 0, &g_peer, sizeof(g_peer)); }
+            if (g_sock != 0xFFFFFFFFu) { pkt_cs v = { CS_MAGIC, 0, 1, 1, 0, 0, 0, g_cs_id }; for (int k = 0; k < 3; k++) sendto(g_sock, (const char *)&v, sizeof(v), 0, &g_peer, sizeof(g_peer)); }
             g_cs_skipwant = 0;
             ((void(THISCALL *)(u32))0x0059E2A0u)(0x00647900u);
             playing = 0;
         } else sk = "Waiting for the other player to skip...";
-    } else if (playing && fresh && g_cs_peer.playing && g_cs_peer.skipwant) sk = "The other player wants to skip: press Space";
+    } else if (playing && fresh && g_cs_peer.playing && g_cs_peer.skipwant && (!g_cs_id || !g_cs_peer.csid || g_cs_peer.csid == g_cs_id)) sk = "The other player wants to skip: press Space";
     (void)lt;
     if (!sk && !playing) {   /* 0.197: the scene-exit wait (host: my own hold; client: the host's, from its state packet) */
-        if (g_role == 0 && g_csz_t && now - g_csz_last < 500) sk = "Both players must be here";   /* 0.218 */
+        if (g_role == 0 && g_csz_t && now - g_csz_last < 500) sk = "Both players must be at the checkpoint";   /* 0.218 */
         else if (g_role == 0 && g_zone_t && now - g_zone_last < 500) sk = zone_text(g_zone_dist);
-        else if (g_role == 1 && fresh && (g_cs_peer.pad2 & 0x80000000u)) sk = (g_cs_peer.pad2 & 0x40000000u) ? "Both players must be here" : zone_text(g_cs_peer.pad2 & 0xFFFFu);
+        else if (g_role == 1 && fresh && (g_cs_peer.pad2 & 0x80000000u)) sk = (g_cs_peer.pad2 & 0x40000000u) ? "Both players must be at the checkpoint" : zone_text(g_cs_peer.pad2 & 0xFFFFu);
     }
     g_ovl_sk = sk;
     static u32 sent_want;
     int changed = (g_cs_skipwant ? 1u : 0u) != sent_want;   /* 0.173: a new vote goes out at once, not with the next 250 ms */
     if (g_sock == 0xFFFFFFFFu || (now - last < 250 && !changed)) return;
     last = now; sent_want = g_cs_skipwant ? 1 : 0;
-    pkt_cs pk = { CS_MAGIC, (u8)waiting, (u8)playing, (u8)(g_cs_skipwant ? 1 : 0), (u8)(g_role == 1 && g_gating ? 1 : 0), 0, 0 };   /* pad = my scripts are frozen */
+    pkt_cs pk = { CS_MAGIC, (u8)waiting, (u8)playing, (u8)(g_cs_skipwant ? 1 : 0), (u8)(g_role == 1 && (g_gating || g_cs_replay_hold) ? 1 : 0), 0, 0, (waiting || playing) ? g_cs_id : 0 };   /* pad = my scripts are frozen */
+    /* 0.248: or I follow the host's cutscenes (g_cs_replay_hold: a host cutscene was replayed here and my scripts are not
+       frozen again yet). End of mission 1 at the bar: the host's cutscene record01b was replayed here (my scripts released),
+       then the host's next RECLOADFULL (record01c) came within seconds: pad was 0, the host waited for my own RECLOADFULL,
+       which my scripts never reach (they follow the host): host "Waiting for the client", client black screen for ever. */
     if (g_role == 0 && g_zone_t && now - g_zone_last < 500) pk.pad2 = 0x80000000u | (g_zone_dist > 0xFFFF ? 0xFFFF : g_zone_dist);   /* 0.197: waiting at a scene exit */
     if (g_role == 0 && g_csz_t && now - g_csz_last < 500) pk.pad2 = 0xC0000000u | (g_csz_dist > 0xFFFF ? 0xFFFF : g_csz_dist);   /* 0.218: waiting at a cutscene */
     pk.pad3 = hud_my_hp();   /* 0.214: my health for the other player's HUD box */
@@ -5622,7 +6348,7 @@ static void copdiag_tick(u32 mission, u32 me, u32 now) {
         float *sp = (sb && sn && sn < 64 && okp(sb, 4) && okp(rdf(sb), 0x20)) ? (float *)(rdf(sb) + 0x10) : 0;
         put("COPDIAG \""); putsafe(frame_name(f), 20); put("\" vt="); putx(rdf(a)); put(" at "); putf(w[0]); put(" "); putf(w[1]); put(" "); putf(w[2]);
         put(" st="); putx(rdf(a + 0x40C)); put(" en="); putf(*(float *)(a + 0x644)); put(" car="); putx(rdf(a + 0x98));
-        put(" beh="); putx(rdf(a + 0x5FC)); put(" sph="); putn(sn); if (sp) { put(" s0="); putf(sp[0]); put(" "); putf(sp[1]); put(" "); putf(sp[2]); }
+        put(" beh="); putx(rdf(a + 0x5FC)); put(" sph="); putn(sn); put(" live="); putn(*(u8 *)(a + 0x694)); if (sp) { put(" s0="); putf(sp[0]); put(" "); putf(sp[1]); put(" "); putf(sp[2]); }
         if (g_role == 1) { npc_slot *c = npc_cache_find_actor(a); if (c) { put(" slot rx_age="); putn(c->last_rx ? now - c->last_rx : 0xFFFFFFFFu); put(" dead="); putn(c->dead); } else put(" NOT in npc cache"); }
         put("\r\n");
     }
@@ -5784,11 +6510,33 @@ static void ped_recv(void *buf, int len) {
    A Retry runs the script again: the old coop car is reused when it still stands at the spot, else frozen (Update
    skipped) and parked 2 km under the map, and a new one is built. */
 static u32 g_cc_src, g_cc_req_t, g_cc_done_src, g_cc_built, g_cc_moved;
+/* 0.264: Molotov Party (mise03): no car of the client's own. Both start at the wheel of "auto" (Paulie beside); the
+   client stays in it and the ride rules move it to a back seat. A second car only gave Paulie somewhere to run to
+   (he followed whichever Tommy left, sat in the coop car, vanished and jammed it). Known by a script object of that
+   mission in the mission's actor vector (+0xF0..+0xF4): "load mise03-..." / "load z mise03-...". */
+static int cc_ride_mission(void) {
+    u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0;
+    if (!m) return 0;
+    u32 b = rdf(m + 0xF0), e = rdf(m + 0xF4);
+    if (!b || e < b || (e - b) / 4 > 4096) return 0;
+    for (u32 q = b; q < e; q += 4) {
+        u32 x = rdf(q); if (!okp(x, 0x70)) continue;
+        u32 fr = rdf(x + 0x68); if (!okp(fr, 0x104)) continue;
+        const char *nm = frame_name(fr); if (!nm || IsBadReadPtr(nm, 16)) continue;
+        const char *t = nm;
+        if (t[0] != 'l' || t[1] != 'o' || t[2] != 'a' || t[3] != 'd' || t[4] != ' ') continue;
+        t += 5; if (t[0] == 'z' && t[1] == ' ') t += 2;
+        if (t[0] == 'm' && t[1] == 'i' && t[2] == 's' && t[3] == 'e' && t[4] == '0' && t[5] == '3' && t[6] == '-') return 1;
+    }
+    return 0;
+}
 static void THISCALL fstc_wrap(u32 human, u32 car, u32 seat) {
     u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0;
     ((void(THISCALL *)(u32, u32, u32))0x0057E020u)(human, car, seat);
     if (g_sock == 0xFFFFFFFFu || !human || human != me || seat != 0 || !car || car == g_cc_car || cc_is_old(car)) return;
     if (!okp(car, 0x2200) || rdf(car) != 0x00623618u) return;
+    if (cc_ride_mission()) { g_cc_src = car; g_cc_req_t = 0; g_cc_done_src = car;
+        put("CC: script seated me at the wheel of \""); putsafe(frame_name(rdf(car + 0x68)), 30); put("\": Molotov Party, no car of the client's own, we share it\r\n"); return; }
     g_cc_src = car; g_cc_req_t = GetTickCount() ? GetTickCount() : 1; g_cc_done_src = 0;
     put("CC: script seated me at the wheel of \""); putsafe(frame_name(rdf(car + 0x68)), 30); put("\", my own car will follow\r\n");
 }
@@ -5900,13 +6648,116 @@ static u32 cc_build(u32 src, const float *pos, const float *quat, const char *wa
 }
 static void cc_seats_off(u32 car) {   /* 0.191 host: Paulie/Sam left my car for the client's (Molotov Party): its seats are not usable here */
     u32 b = rdf(car + 0x21CC), e = rdf(car + 0x21D0), n = b && e > b ? (e - b) / 0xA0 : 0;
+    /* 0.259: this also kept ME out: the host could see "Get in back" on the client's car but the entry was cut off (every
+       500 ms the seat flag +0xC went back to 0; 0.258 log "usable 0x0 of 4" each time). While I stand within 6 m of the
+       car on foot, or sit in it, its free seats are usable (the 0.192 step still moves Paulie / Sam back to my car). */
+    {
+        u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0, f = rdf(car + 0x68);
+        float *mp = player_pos();
+        int in_it = me && rdf(me + 0x98) == car;
+        int near = 0;
+        if (me && !rdf(me + 0x98) && mp && okp(f, 0x50)) { float dx = *(float *)(f + 0x40) - mp[0], dz = *(float *)(f + 0x48) - mp[2]; near = dx * dx + dz * dz < 36.0f; }
+        if (in_it || near) {
+            static u32 lastlog;
+            for (u32 k = 0; k < n && k < 8; k++) if (!rdf(b + k * 0xA0 + 0x10)) *(u8 *)(b + k * 0xA0 + 0xC) = 1;
+            if (GetTickCount() - lastlog > 10000) { lastlog = GetTickCount(); put("CC: I am at the client's car: its seats are open for me\r\n"); }
+            return;
+        }
+    }
     for (u32 k = 0; k < n && k < 8; k++) {
         u32 h = rdf(b + k * 0xA0 + 0x10);
         if (*(u8 *)(b + k * 0xA0 + 0xC) && !h) { *(u8 *)(b + k * 0xA0 + 0xC) = 0; }
     }
 }
+static int npc_in_peer_car(const float *p) {   /* 0.261: p within 1.5 m (xz) of the centre of a car the peer drives here */
+    if (!p) return 0;
+    u32 now = GetTickCount();
+    for (int i = 0; i < 4; i++) {
+        u32 a = g_rc[i].actor;
+        if (!a || !g_rc[i].last_rx || now - g_rc[i].last_rx > 600 || a == g_send_car || !okp(a, 0x70)) continue;
+        u32 f = rdf(a + 0x68); if (!okp(f, 0x50)) continue;
+        float dx = p[0] - *(float *)(f + 0x40), dz = p[2] - *(float *)(f + 0x48);
+        if (dx * dx + dz * dz < 2.25f) return 1;   /* inside the cabin only, not someone beside a door */
+    }
+    return 0;
+}
+/* 0.261 diagnostics: my state changes on foot next to a car the peer drives (the "get in" that goes nowhere) */
+static void entry_diag(u32 me, u32 now) {
+    static u32 lastst = 0xFFFFFFFFu, nlog;
+    u32 st = rdf(me + 0x40C);
+    if (st == lastst) return;
+    lastst = st;
+    if (rdf(me + 0x98) || nlog >= 60) return;
+    float *mp = player_pos(); if (!mp) return;
+    for (int i = 0; i < 4; i++) {
+        u32 a = g_rc[i].actor;
+        if (!a || !g_rc[i].last_rx || now - g_rc[i].last_rx > 600 || a == g_send_car || !okp(a, 0x2200)) continue;
+        u32 f = rdf(a + 0x68); if (!okp(f, 0x50)) continue;
+        float cx = *(float *)(f + 0x40), cz = *(float *)(f + 0x48), dx = mp[0] - cx, dz = mp[2] - cz;
+        if (dx * dx + dz * dz > 64.0f) continue;
+        nlog++;
+        u32 b = rdf(a + 0x21CC), e = rdf(a + 0x21D0), n = b && e > b ? (e - b) / 0xA0 : 0;
+        put("ENTRY st="); putn(st); put(" car \""); putsafe(frame_name(f), 24); put("\" mask="); putx(rdf(a + 0x21C0));
+        put(" allow="); putx(rdf(a + 0x21C4)); put(" lock="); putn(*(u8 *)(a + 0x20F6)); put(" f4="); putn(*(u8 *)(a + 0x20F4));
+        put(" pdoors="); putn(g_rc[i].pdoors); put(" seats:");
+        for (u32 k = 0; k < n && k < 6; k++) { put(" "); putn(*(u8 *)(b + k * 0xA0 + 0xC)); put("/"); putx(rdf(b + k * 0xA0 + 0x10)); }
+        put(" humans near:");
+        for (u32 j = 0; j < g_nc_n; j++) {
+            npc_slot *c = &g_nc[j]; if (!c->frame || !okp(c->frame, 0x50)) continue;
+            float hx = *(float *)(c->frame + 0x40) - cx, hz = *(float *)(c->frame + 0x48) - cz;
+            if (hx * hx + hz * hz < 9.0f) { put(" \""); putsafe(frame_name(c->frame), 16); put("\" car="); putx(okp(c->actor, 0x100) ? rdf(c->actor + 0x98) : 0); put(" sph="); putn(okp(c->actor, 0x700) ? *(u8 *)(c->actor + 0x694) : 0); }
+        }
+        put("\r\n");
+    }
+}
 static void cc_tick(u32 mission, u32 me, u32 now) {
     if (g_sock == 0xFFFFFFFFu) return;
+    {   /* 0.269: after a save load (SEATFIX put me at the wheel with 0x57E020) I got out and could not get in again: the
+           car I left (nobody at the wheel, not driven by the peer) gets its doors allowed and registered again, 1.5 s
+           after I got out, while I stand within 12 m. Up to 3 tries per exit. */
+        static u32 incar, left, left_t, tries;
+        u32 c = rdf(me + 0x98);
+        if (c && rdf(me + 0x40C) == 9) { incar = c; left = 0; }
+        else if (!c && incar) { left = incar; incar = 0; left_t = now; tries = 0; }
+        if (left && now - left_t > 1500 && tries < 3 && !c && okp(left, 0x2300) && rdf(left) == 0x00623618u && rdf(left + 0x10) == 4) {
+            u32 b = rdf(left + 0x21CC), e = rdf(left + 0x21D0), n = b && e > b ? (e - b) / 0xA0 : 0;
+            int fed = 0; for (int k = 0; k < 4; k++) if (g_rc[k].actor == left && g_rc[k].last_rx && now - g_rc[k].last_rx < 1000) fed = 1;
+            u32 lf = rdf(left + 0x68); float *mp = player_pos();
+            float dx = okp(lf, 0x50) && mp ? *(float *)(lf + 0x40) - mp[0] : 99.0f, dz = okp(lf, 0x50) && mp ? *(float *)(lf + 0x48) - mp[2] : 99.0f;
+            if (fed || n < 1 || n > 8 || rdf(b + 0x10) || now - left_t > 30000) left = 0;
+            else if (dx * dx + dz * dz < 144.0f) {
+                u32 full = (1u << n) - 1, mk = rdf(left + 0x21C0), al = rdf(left + 0x21C4), us = 0;
+                for (u32 k = 0; k < n; k++) if (*(u8 *)(b + k * 0xA0 + 0xC)) us |= 1u << k;
+                if (mk != full || (al & full) != full || us != full) {
+                    tries++;
+                    car_doors_allow(left);
+                    ((void(THISCALL *)(u32, u32))0x00429580u)(left, 1);
+                    ((void(THISCALL *)(u32, u32))0x00429580u)(left, 0);
+                    put("DOORS: the car I got out of (\""); putsafe(frame_name(lf), 24); put("\") had mask "); putx(mk); put(" allowed "); putx(al); put(" usable "); putx(us);
+                    put(": doors registered again, mask "); putx(rdf(left + 0x21C0)); put("\r\n");
+                } else left = 0;
+            }
+        }
+    }
+    {   /* 0.268: a save made while I rode in the back: the load put me in seat 3 of a car with nobody at the wheel (the
+           client too, in its copy): nobody could drive, and after getting out nobody could get in again. Host, once per
+           scene: in a car, not at the wheel, the wheel free -> moved to the wheel. */
+        static u32 done_scene;
+        if (g_role == 0 && g_scene_t && done_scene != g_scene_t && now - g_scene_t > 1500 && now - g_scene_t < 20000 && !cs_playing() && !g_dark && !g_reload_t) {
+            u32 car = rdf(me + 0x98);
+            if (car && okp(car, 0x2300) && rdf(car) == 0x00623618u && rdf(car + 0x10) == 4 && rdf(me + 0x40C) == 9) {
+                u32 seat = rdf(me + 0xAC), b = rdf(car + 0x21CC);
+                done_scene = g_scene_t;
+                if (seat != 0 && okp(b, 0xA0) && !rdf(b + 0x10)) {
+                    ((void(THISCALL *)(u32, u32, u32, u32))0x0041D810u)(car, 0, seat, 0);
+                    ((void(THISCALL *)(u32, u32, u32))0x0057E020u)(me, car, 0);
+                    put("SEATFIX: the load put me in seat "); putn(seat); put(" of \""); putsafe(frame_name(rdf(car + 0x68)), 24);
+                    put("\" with nobody at the wheel: moved to the wheel"); put(rdf(me + 0x98) == car && rdf(me + 0xAC) == 0 ? " (ok)\r\n" : " (FAILED)\r\n");
+                }
+            }
+        }
+    }
+    entry_diag(me, now);
     if (g_role == 0 && g_cc_car && cc_in_mission(mission, g_cc_car)) {
         static u32 last, moved; if (now - last > 500) { last = now; cc_seats_off(g_cc_car);
             /* 0.192: seat flags did not stop Paulie (Molotov Party: he follows the client's Tommy into its car on the host,
@@ -5915,16 +6766,46 @@ static void cc_tick(u32 mission, u32 me, u32 now) {
             u32 b = rdf(g_cc_car + 0x21CC), e = rdf(g_cc_car + 0x21D0), n = b && e > b ? (e - b) / 0xA0 : 0;
             u32 hc = rdf(me + 0x98);
             int hc_ok = hc && hc != g_cc_car && okp(hc, 0x2200) && rdf(hc) == 0x00623618u && rdf(me + 0x40C) == 9;
+            /* 0.263: on foot, or riding in the client's car myself: Paulie followed me in (0.262 log: seat 1 of coop_car
+               beside me) and the client's car froze. He goes back to the mission's car ("auto") instead. */
+            if (!hc_ok) { hc = g_cc_src; hc_ok = hc && hc != g_cc_car && okp(hc, 0x2200) && rdf(hc) == 0x00623618u && rdf(hc + 0x10) == 4; }
             for (u32 k = 0; k < n && k < 8; k++) {
                 u32 h = rdf(b + k * 0xA0 + 0x10);
                 if (!h || h == me || h == g_proxy || !okp(h, 0x700) || rdf(h + 0x10) != 27) continue;
                 if (!hc_ok) { static u32 nl; if (nl++ < 10) { put("CC: \""); putsafe(frame_name(rdf(h + 0x68)), 24); put("\" sits in the client's car here, I am not in a car to move it to\r\n"); } continue; }
                 u32 hb = rdf(hc + 0x21CC), he = rdf(hc + 0x21D0), hn = hb && he > hb ? (he - hb) / 0xA0 : 0, free = 0;
                 for (u32 j = 1; j < hn && j < 8; j++) if (*(u8 *)(hb + j * 0xA0 + 0xC) && !rdf(hb + j * 0xA0 + 0x10)) { free = j; break; }
+                for (u32 j = 1; !free && j < hn && j < 8; j++) if (!rdf(hb + j * 0xA0 + 0x10)) { free = j; break; }
                 if (!free) continue;
                 ((void(THISCALL *)(u32, u32, u32, u32))0x0041D810u)(g_cc_car, 0, k, 0);
                 ((void(THISCALL *)(u32, u32, u32))0x0057E020u)(h, hc, free);
-                if (moved++ < 20) { put("CC: \""); putsafe(frame_name(rdf(h + 0x68)), 24); put("\" got into the client's car here: moved into my car, seat "); putn(free); put("\r\n"); }
+                if (moved++ < 20) { put("CC: \""); putsafe(frame_name(rdf(h + 0x68)), 24); put("\" got into the client's car here: moved into \""); putsafe(frame_name(rdf(hc + 0x68)), 24); put("\", seat "); putn(free); put("\r\n"); }
+            }
+        }
+    }
+    /* 0.260 client: the mirror of the host's 0.192 step. Molotov Party: my own Paulie (the host's, copied here) follows MY
+       Tommy and climbs out of the host's "auto" into my coop_car (client log: seat 1 of coop_car = Paulie), "vanishes"
+       there and can jam the car. On the host he stays in the host's car. A game character in a seat of my coop car is
+       moved back into a free passenger seat of the car my coop car was made from (the host's car here). */
+    if (g_role == 1 && g_cc_car && me && cc_in_mission(mission, g_cc_car)) {
+        static u32 last, moved;
+        if (now - last > 500) { last = now;
+            u32 b = rdf(g_cc_car + 0x21CC), e = rdf(g_cc_car + 0x21D0), n = b && e > b ? (e - b) / 0xA0 : 0;
+            u32 hc = g_cc_src;
+            /* 0.261: cc_in_mission(auto) was false here (the script's cars are not in that vector): never moved */
+            int hc_ok = hc && hc != g_cc_car && okp(hc, 0x2200) && rdf(hc) == 0x00623618u && rdf(hc + 0x10) == 4;
+            for (u32 k = 0; k < n && k < 8; k++) {
+                u32 h = rdf(b + k * 0xA0 + 0x10);
+                if (!h || h == me || !okp(h, 0x700) || rdf(h + 0x10) != 27) continue;
+                if (!hc_ok) { static u32 nl; if (nl++ < 10) { put("CC: \""); putsafe(frame_name(rdf(h + 0x68)), 24); put("\" sits in my car, the host's car is not here to move it to (src "); putx(hc); put(")\r\n"); } continue; }
+                u32 hb = rdf(hc + 0x21CC), he = rdf(hc + 0x21D0), hn = hb && he > hb ? (he - hb) / 0xA0 : 0, free = 0;
+                /* seat 1 first (where the host has him), then any free passenger seat; the usable flag is ignored here */
+                if (hn > 1 && !rdf(hb + 0xA0 + 0x10)) free = 1;
+                for (u32 j = 2; !free && j < hn && j < 8; j++) if (!rdf(hb + j * 0xA0 + 0x10)) { free = j; break; }
+                if (!free) { static u32 nf; if (nf++ < 5) put("CC: no free seat in the host's car for him\r\n"); continue; }
+                ((void(THISCALL *)(u32, u32, u32, u32))0x0041D810u)(g_cc_car, 0, k, 0);
+                ((void(THISCALL *)(u32, u32, u32))0x0057E020u)(h, hc, free);
+                if (moved++ < 20) { put("CC: \""); putsafe(frame_name(rdf(h + 0x68)), 24); put("\" got into my car: moved back into the host's car, seat "); putn(free); put("\r\n"); }
             }
         }
     }
@@ -6078,6 +6959,7 @@ static void retry_cc_tick(u32 me, u32 now) {
     if (!g_scene_t || (int)(g_scene_t + 2000 - g_retry_cc_t) < 0 || now - g_scene_t < 1500 || cs_playing() || g_dark || g_reload_t) return;
     u32 car = rdf(me + 0x98);
     if (!car || rdf(car) != 0x00623618u || rdf(car + 0x10) != 4 || rdf(me + 0x40C) != 9 || car == g_cc_car) return;
+    if (cc_ride_mission()) { g_retry_cc_t = 0; put("RETRYCC: Molotov Party, no car of the client's own\r\n"); return; }   /* 0.264 */
     if (g_role == 0) {   /* 0.211: the city autosave put the host into the client's garage car ("g_car_2"): back into my own */
         g_retry_cc_t = 0;
         const char *cn = frame_name(rdf(car + 0x68));
@@ -6141,6 +7023,17 @@ static void car_tick(u32 mission, u32 me) {
     static u32 last, seq, lastcar, lastmode, lastm, laste;
     u32 now = GetTickCount();
     if (g_sock == 0xFFFFFFFFu) return;
+    if (g_cm_hold_t) {   /* 0.252 */
+        /* 0.254: Molotov Party: the host ran CHANGE_MISSION three times (the chain of loads), the last one after the new
+           scene was already seen, so its streams stayed off for 60 s into the mission, and the 60 s release dropped every
+           car again - with it the client's car copy the host had just built (g_cc_car): the players saw no cars of each
+           other. Now: a new mission epoch also ends the pause, and no release drops the cars (the scene / epoch change
+           has done that already). */
+        u32 ep = g_role == 0 ? g_epoch : g_host_epoch;
+        if (ep != g_cm_hold_ep) { g_cm_hold_t = 0; put("CAR: new mission epoch after CHANGE_MISSION, car streams on again\r\n"); }
+        else if (now - g_cm_hold_t < 30000) return;
+        else { g_cm_hold_t = 0; put("CAR: 30 s after CHANGE_MISSION, car streams on again\r\n"); }
+    }
     {   /* a retry/reload rebuilds the cars (pointers may be reused): forget every remote car (0.66 kept writing into them) */
         u32 ep = g_role == 0 ? g_epoch : g_host_epoch;
         if (mission != lastm || ep != laste || g_reload_t) {
@@ -6217,7 +7110,11 @@ static void car_tick(u32 mission, u32 me) {
     {
         static u32 reseated_car;
         if (!car) reseated_car = 0;
-        if (g_passenger && car && ride && car != reseated_car && rdf(me + 0xAC) == 0) {
+        /* 0.256: not while my own car is about to be built for this car (the script seated me at its wheel: CC moves me into
+           coop_car within a second). Molotov Party start: I was first slid into seat 3 of the host's "auto" (Sam's side);
+           the host showed my stand-in climbing out of its car into my car and vanishing. */
+        int cc_pending = g_role == 1 && g_cc_req_t && g_cc_src == car && !g_cc_done_src && now - g_cc_req_t < 15000;
+        if (g_passenger && car && ride && car != reseated_car && rdf(me + 0xAC) == 0 && !cc_pending) {
             u32 b = rdf(car + 0x21CC), e = rdf(car + 0x21D0), n = b && e > b ? (e - b) / 0xA0 : 0;
             if (n > 1 && rdf(b + 0x10) == me) {
                 /* 0.172: rear right (3) first, then rear left, then the front passenger seat (taxi mission start) */
@@ -6372,12 +7269,40 @@ static void car_tick(u32 mission, u32 me) {
                 *(u8 *)(a + 0x20F4) = 0; g_rc[i].st_rx = 0;
                 if (g_rc[i].pdoors) { *(u32 *)(a + 0x21C0) &= ~1u; g_rc[i].pdoors = 0; }   /* door 0 really is off the list */
                 if (!g_rc[i].st_loads) ((void(THISCALL *)(u32, u32))0x004C31E0u)(a + 0x70, 0);
+                car_doors_allow(a);   /* 0.258 */
                 ((void(THISCALL *)(u32, u32))0x00429580u)(a, 1);
                 u32 m1 = rdf(a + 0x21C0);
                 ((void(THISCALL *)(u32, u32))0x00429580u)(a, 0);
                 put("CAR: points re-registered mask "); putx(m0); put(" -> "); putx(m1); put(" -> "); putx(rdf(a + 0x21C0)); put("\r\n");
             }
             put("CAR: peer left \""); putsafe(frame_name(rdf(g_rc[i].actor + 0x68)), 30); put("\", handed back to the game\r\n");
+        }
+    }
+    /* 0.262: a car the peer drives lost its door points here while the stream went on (0.261 ENTRY on the client: "auto"
+       mask 0x0 for the whole drive, after my own ride in it at the mission start and the move into my coop car). The
+       "get in" then went nowhere until the driver left. While the peer drives it and I am not in it, put the doors back
+       the way stream start does: all registered, the driver's taken off the usable list. */
+    {
+        static u32 lastchk; static u32 nre;
+        u32 me = 0; { u32 g = rdf(0x0063788Cu), mm = g ? rdf(g + 0x24) : 0; me = mm ? rdf(mm + 0xE4) : 0; }
+        if (me && now - lastchk > 500) { lastchk = now;
+            u32 mm = rdf(rdf(0x0063788Cu) + 0x24);
+            for (int i = 0; i < 4; i++) {
+                u32 a = g_rc[i].actor;
+                if (!a || !g_rc[i].last_rx || now - g_rc[i].last_rx > 600 || g_rc[i].final || a == g_send_car || !okp(a, 0x2200)) continue;
+                if (rdf(me + 0x98) == a || !g_passenger) continue;
+                u32 b = rdf(a + 0x21CC), e = rdf(a + 0x21D0), n = b && e > b ? (e - b) / 0xA0 : 0;
+                if (n < 2 || n > 8) continue;
+                u32 full = (1u << n) - 1, mk = rdf(a + 0x21C0);
+                if ((mk | 1u) == full && g_rc[i].pdoors) continue;
+                car_doors_allow(a);
+                ((void(THISCALL *)(u32, u32))0x00429580u)(a, 0);
+                if (rdf(a + 0x21C0) & 1) {
+                    if (!(mk & 1u) || !g_rc[i].pdoors) ((void(THISCALL *)(u32, u32))0x0055DF10u)(mm + 0x29EC, b + 0x14);   /* the driver's door: off the usable list */
+                    g_rc[i].pdoors = 1;
+                }
+                if (nre++ < 20) { put("DOORS: \""); putsafe(frame_name(rdf(a + 0x68)), 24); put("\" lost its doors here while the peer drives (mask "); putx(mk); put("), put back: "); putx(rdf(a + 0x21C0)); put("\r\n"); }
+            }
         }
     }
     /* the puppet in its seat: car world matrix * loc, heading of the car */
@@ -6497,7 +7422,7 @@ static void aid_recv(void *buf, int len) {
     }
 }
 static void aic_tick(u32 mission, u32 me, u32 now) {
-    if (g_sock == 0xFFFFFFFFu) return;
+    if (g_sock == 0xFFFFFFFFu || g_cm_hold_t) return;   /* 0.252: not between CHANGE_MISSION and the new scene */
     if (g_role == 0) {
         static u32 last;
         if (now - last < 50) return;
@@ -6548,6 +7473,7 @@ static void aic_recv(void *buf, int len) {
     pkt_cars *c = (pkt_cars *)buf;
     static u32 last_seq;
     if (g_role != 1 || len < 20 || c->len > 8192 || len != (int)(20 + c->len)) return;
+    if (g_cm_hold_t) return;   /* 0.252 */
     { u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m || !rdf(m + 0xE4)) return; }
     if (c->seq <= last_seq && last_seq - c->seq < 100000) return;
     last_seq = c->seq;
@@ -6571,6 +7497,121 @@ static void aic_recv(void *buf, int len) {
     for (u32 k = 0; k < c->len; k++) a->st[k] = c->d[k];
     a->len = c->len; a->fresh = 1; a->rx = now; g_aic_rx++;
 }
+
+/* ---- 0.265: parked mission cars (Molotov Party: "enemycar01..03" in Morello's garage, to be wrecked) ----
+   Nobody drives them, so no stream carried their damage: each side wrecked its own copy. Now the game's own save of such
+   a car (vtbl+0x5C) goes to the other side when it changed and the loading side takes it (vtbl+0x60).
+   Host: sends whenever its copy changed (at most 4 times a second). Client: sends only after something hit its copy
+   (car Hit, vtable 0x623618 +0x7C = 0x423600, hooked) in the last second, so a burning wreck does not ping-pong.
+   After a load the own save is taken as the new baseline (no echo). Only cars named "enemycar*" for now. */
+typedef struct { u32 car, hash, base, tx_t, load_t, hit_t, loads, lastlen; } pcd_slot;
+static pcd_slot g_pcd[8];
+int g_pcd_block;
+static u32 g_carhit_orig;
+static int pcd_name_ok(const char *nm) {
+    return nm && nm[0] == 'e' && nm[1] == 'n' && nm[2] == 'e' && nm[3] == 'm' && nm[4] == 'y' && nm[5] == 'c' && nm[6] == 'a' && nm[7] == 'r';
+}
+static pcd_slot *pcd_find(u32 car) { for (int i = 0; i < 8; i++) if (g_pcd[i].car == car) return &g_pcd[i]; return 0; }
+static u32 THISCALL car_hit_wrap(u32 self, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, u32 a8, u32 a9) {
+    pcd_slot *p = pcd_find(self); if (p) p->hit_t = GetTickCount() | 1;
+    return ((u32(THISCALL *)(u32, u32, u32, u32, u32, u32, u32, u32, u32))g_carhit_orig)(self, a2, a3, a4, a5, a6, a7, a8, a9);
+}
+static void install_car_hit_hook(void) {
+    u32 slot = 0x00623618u + 0x7C, cur = *(u32 *)slot, old;
+    if (cur != 0x00423600u) { put("car hit hook: slot holds "); putx(cur); put(", expected 0x423600: not installed\r\n"); return; }
+    g_carhit_orig = cur;
+    if (!VirtualProtect((void *)slot, 4, 0x04, &old)) return;
+    *(u32 *)slot = (u32)car_hit_wrap;
+    VirtualProtect((void *)slot, 4, old, &old);
+    put("car hit hook: car Hit (vtable 0x623618 +0x7C) hooked\r\n");
+}
+static u32 pcd_save(u32 car, u8 *buf, u32 max) {
+    u32 sz = ((u32(THISCALL *)(u32))vfn(car, 0x58))(car);
+    if (!sz || sz > max) return 0;
+    u8 *p = buf;
+    if (!((u8(THISCALL *)(u32, u8 **))vfn(car, 0x5C))(car, &p)) return 0;
+    return (u32)(p - buf);
+}
+static u32 pcd_fnv(const u8 *b, u32 n) { u32 h = 2166136261u; for (u32 i = 0; i < n; i++) { h ^= b[i]; h *= 16777619u; } return h; }
+static void pcd_tick(u32 mission, u32 me, u32 now) {
+    static u32 last, ep;
+    if (g_sock == 0xFFFFFFFFu || g_cm_hold_t || g_dark || g_restart_pending || g_reload_t) return;
+    u32 myep = g_role == 0 ? g_epoch : g_host_epoch;
+    if (ep != myep) { ep = myep; for (int i = 0; i < 8; i++) g_pcd[i].car = 0; }
+    if (g_scene_t && now - g_scene_t < 3000) return;
+    if (now - last < 100) return;
+    last = now;
+    static u32 lastscan;
+    if (now - lastscan > 2000) {   /* the cars: re-found every 2 s (a Retry makes new ones) */
+        lastscan = now;
+        static u32 acts[1024]; u32 n = npc_list(mission, acts, 1024);
+        for (int i = 0; i < 8; i++) if (g_pcd[i].car && (!okp(g_pcd[i].car, 0x2300) || rdf(g_pcd[i].car) != 0x00623618u)) g_pcd[i].car = 0;
+        for (u32 i = 0; i < n; i++) {
+            u32 car = acts[i];
+            if (!okp(car, 0x2300) || rdf(car) != 0x00623618u || rdf(car + 0x10) != 4 || pcd_find(car)) continue;
+            const char *nm = frame_name(rdf(car + 0x68));
+            if (!pcd_name_ok(nm)) continue;
+            for (int k = 0; k < 8; k++) if (!g_pcd[k].car) {
+                g_pcd[k].car = car; g_pcd[k].hash = str_hash(nm); g_pcd[k].base = 0; g_pcd[k].tx_t = 0; g_pcd[k].load_t = 0; g_pcd[k].hit_t = 0; g_pcd[k].loads = 0; g_pcd[k].lastlen = 0;
+                put("PCD: watching \""); putsafe(nm, 24); put("\"\r\n"); break;
+            }
+        }
+    }
+    static pkt_cars c;
+    for (int i = 0; i < 8; i++) {
+        pcd_slot *p = &g_pcd[i];
+        u32 car = p->car;
+        if (!car) continue;
+        /* someone drives it: the car streams carry it */
+        u32 b = rdf(car + 0x21CC);
+        if (car == g_send_car || (okp(b, 0xA0) && rdf(b + 0x10))) continue;
+        { int fed = 0; for (int k = 0; k < 4; k++) if (g_rc[k].actor == car && g_rc[k].last_rx && now - g_rc[k].last_rx < 1000) fed = 1; if (fed) continue; }
+        u32 n = pcd_save(car, c.d, sizeof(c.d));
+        if (!n) continue;
+        u32 h = pcd_fnv(c.d, n);
+        if (!p->base) { p->base = h; continue; }   /* first look: no change yet */
+        if (h == p->base) continue;
+        if (now - p->tx_t < 250) continue;
+        if (g_role == 1 && (!p->hit_t || now - p->hit_t > 1000)) { p->base = h; continue; }   /* client: only its own hits go out */
+        if (p->load_t && now - p->load_t < 150) { p->base = h; continue; }
+        p->base = h; p->tx_t = now;
+        c.magic = PCD_MAGIC; c.seq = now; c.epoch = myep; c.hash = p->hash; c.len = n;
+        sendto(g_sock, (const char *)&c, (int)(20 + n), 0, &g_peer, sizeof(g_peer));
+        static u32 nl; if (nl++ < 30) { put("PCD: sent \""); putsafe(frame_name(rdf(car + 0x68)), 24); put("\" ("); putn(n); put(" bytes)\r\n"); }
+    }
+}
+static void pcd_recv(void *buf, int len) {
+    pkt_cars *c = (pkt_cars *)buf;
+    if (len < 20 || c->len > 8192 || len != (int)(20 + c->len) || c->len < 0x7B + 8) return;
+    if (g_cm_hold_t || g_dark || g_restart_pending || g_reload_t) return;
+    if (c->epoch != (g_role == 0 ? g_epoch : g_host_epoch)) return;
+    { u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m || !rdf(m + 0xE4)) return; }
+    pcd_slot *p = 0;
+    for (int i = 0; i < 8; i++) if (g_pcd[i].car && g_pcd[i].hash == c->hash) { p = &g_pcd[i]; break; }
+    if (!p) return;
+    u32 car = p->car;
+    if (!okp(car, 0x2300) || rdf(car) != 0x00623618u) { p->car = 0; return; }
+    u32 b = rdf(car + 0x21CC); if (car == g_send_car || (okp(b, 0xA0) && rdf(b + 0x10))) return;
+    u8 *cp = c->d + c->len - 0x7B;
+    if (*(u16 *)cp != 3) return;
+    cp[3] = *(u8 *)(car + 0x20F4);                 /* my own door registration stays */
+    *(u32 *)(cp + 0x23) = rdf(car + 0x21C0);
+    cp[0x4C] = *(u8 *)(car + 0x20F6);              /* and my lock */
+    u8 *ls = (u8 *)0x0042BDC7u; u32 lold; int lp = 0;
+    if (ls[0] == 0x8B && ls[1] == 0x83 && VirtualProtect(ls, 6, 0x40, &lold)) {
+        ls[0] = 0xE9; *(u32 *)(ls + 1) = 0x0042BDFDu - (0x0042BDC7u + 5); ls[5] = 0x90; lp = 1;
+    }
+    u8 keep215c = *(u8 *)(car + 0x215C);
+    { extern int g_pcd_glass; g_pcd_glass = 1; }   /* 0.266: glass stays as it is here (user: "camı görmesekte olur") */
+    u8 *q = c->d;
+    u8 ok = ((u8(THISCALL *)(u32, u8 **))vfn(car, 0x60))(car, &q);
+    { extern int g_pcd_glass; g_pcd_glass = 0; }
+    if (lp) { ls[0] = 0x8B; ls[1] = 0x83; ls[2] = 0xCC; ls[3] = 0x21; ls[4] = 0x00; ls[5] = 0x00; VirtualProtect(ls, 6, lold, &lold); }
+    *(u8 *)(car + 0x215C) = keep215c;
+    p->lastlen = c->len; p->load_t = GetTickCount() | 1;
+    { static u8 tmp[8192]; u32 n = pcd_save(car, tmp, sizeof(tmp)); if (n) p->base = pcd_fnv(tmp, n); }
+    if (p->loads++ < 3 || !ok) { put("PCD: loaded the "); put(g_role == 0 ? "client's" : "host's"); put(" \""); putsafe(frame_name(rdf(car + 0x68)), 24); put(ok ? "\"\r\n" : "\" FAILED\r\n"); }
+}
 static void car_recv(void *buf, int len) {
     pkt_car *c = (pkt_car *)buf;
     static u32 last_seq;
@@ -6582,6 +7623,7 @@ static void car_recv(void *buf, int len) {
     }
     u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0;
     if (!m || !rdf(m + 0xE4)) return;   /* 0.186: in the menu (the client quit first: its cars were freed, the host still streamed) */
+    if (g_cm_hold_t) return;   /* 0.252: between CHANGE_MISSION and the new scene */
     int slot = -1;
     for (int i = 0; i < 4; i++) if (g_rc[i].actor && g_rc[i].hash == c->hash) { slot = i; break; }
     {   /* which car the peer sits in, and for how long (decides who drives) — needs the actor: by slot, or my own car */
@@ -6668,6 +7710,7 @@ static void car_recv(void *buf, int len) {
             g_rc[slot].pdoors = 0;
             if (g_rc[slot].actor != g_send_car && (!me || rdf(me + 0x98) != g_rc[slot].actor)) {
                 u32 a = g_rc[slot].actor, b = rdf(a + 0x21CC);
+                car_doors_allow(a);   /* 0.258 */
                 if (g_passenger && b && rdf(a + 0x21D0) - b >= 2 * 0xA0) {
                     /* passenger test: every door registered, then the driver's door (seat 0, item at entry 0 + 0x14) taken
                        off the usable list by hand; its mask bit stays set so the game's 0x429580(car, 0) leaves it off */
@@ -7746,6 +8789,35 @@ static u32 WINAPI lobby_thread(void *arg) {
     for (;;) { MSG_ msg; while (PeekMessageA(&msg, 0, 0, 0, 1)) { TranslateMessage(&msg); DispatchMessageA(&msg); } Sleep(200); }
     return 0;
 }
+/* 0.251: client crash while loading mission 2 (mise02a-taxi after the host's CHANGE_MISSION): 0x402F46 in 0x402DC0, the
+   city-caching manager (0x63D268, the one CITYCACHING_TICK op 0x148 runs), called by the loader at 0x5A4AB2 when
+   caching is on (0x63D28C): one of its cached objects was already freed (pointer 0xC0B33AC4). The loader's call now
+   goes through cc_guard: an access violation inside 0x402DC0 ends that call (registers and stack as before it) instead
+   of the game. Logged as "CCGUARD". */
+volatile u32 g_ccg_esp, g_ccg_on, g_ccg_hits;
+extern void cc_guard_resume(void);
+__attribute__((naked)) static void cc_guard(void) {
+    __asm__ volatile(
+        "pushal\n\t"
+        "movl %esp, _g_ccg_esp\n\t"
+        "movl $1, _g_ccg_on\n\t"
+        "movl $0x00402DC0, %eax\n\t"
+        "call *%eax\n\t"
+        ".globl _cc_guard_resume\n"
+        "_cc_guard_resume:\n\t"
+        "movl $0, _g_ccg_on\n\t"
+        "popal\n\t"
+        "ret\n\t");
+}
+static void install_cc_guard(void) {
+    u8 *p = (u8 *)0x005A4AB2u; u32 old;
+    static const u8 want[5] = { 0xE8, 0x09, 0xE3, 0xE5, 0xFF };
+    for (int k = 0; k < 5; k++) if (p[k] != want[k]) { put("CCGUARD: loader call site unexpected, not installed\r\n"); return; }
+    if (!VirtualProtect(p, 5, 0x40, &old)) return;
+    *(u32 *)(p + 1) = (u32)cc_guard - 0x005A4AB7u;
+    VirtualProtect(p, 5, old, &old); FlushInstructionCache(GetCurrentProcess(), p, 5);
+    put("CCGUARD: city-caching flush at mission load guarded\r\n");
+}
 /* 0.174: crash report. A vectored handler sees every exception first; only those raised in Game.exe or in this module are
    logged (IsBadReadPtr's own faults are inside kernel32 and are skipped), at most 6, then the game goes on as before. */
 static u32 g_mod_lo, g_mod_hi;
@@ -7753,6 +8825,12 @@ static long WINAPI crash_veh(void *ep) {
     static volatile u32 n;
     u32 *er = *(u32 **)ep, *ctx = ((u32 **)ep)[1];
     u32 code = er[0], eip = (u32)er[3];
+    if (g_ccg_on && code == 0xC0000005u && eip >= 0x00402DC0u && eip < 0x00402F90u) {   /* 0.251 */
+        g_ccg_on = 0; g_ccg_hits++;
+        ctx[0xC4 / 4] = g_ccg_esp; ctx[0xB8 / 4] = (u32)cc_guard_resume;
+        if (g_ccg_hits <= 5) { put("CCGUARD: bad cached object in the city-caching flush (at "); putx(eip); put(", reading "); putx(er[6]); put("): flush cut short, the load goes on\r\n"); }
+        return -1;   /* EXCEPTION_CONTINUE_EXECUTION */
+    }
     static u32 ls_lo, ls_hi;
     if (!ls_lo) { u32 b = (u32)GetModuleHandleA("LS3DF.dll"); if (b && !IsBadReadPtr((void *)b, 0x200)) { u32 pe = b + rdf(b + 0x3C); ls_lo = b; ls_hi = b + rdf(pe + 0x50); } else ls_lo = 1; }
     int ours = eip >= g_mod_lo && eip < g_mod_hi, game = (eip >= 0x00401000u && eip < 0x00700000u) || (eip >= ls_lo && eip < ls_hi && ls_lo > 1);
@@ -7770,7 +8848,7 @@ static long WINAPI crash_veh(void *ep) {
         u32 v = *(u32 *)a;
         if ((v >= 0x00401000u && v < 0x00620000u) || (v >= g_mod_lo && v < g_mod_hi)) { put(" "); putx(v); if (v >= g_mod_lo && v < g_mod_hi) { put("(+"); putx(v - g_mod_lo); put(")"); } shown++; }
     }
-    put("\r\n  last: version 0.218, role "); putn((u32)g_role); put(", t="); putn(GetTickCount() - g_t0); put("\r\n");
+    put("\r\n  last: version 0.269, role "); putn((u32)g_role); put(", t="); putn(GetTickCount() - g_t0); put("\r\n");
     flush();
     return 0;
 }
@@ -7795,7 +8873,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    put("coop_probe 0.218 pid="); putn(GetCurrentProcessId());
+    put("coop_probe 0.269 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);
@@ -7873,9 +8951,10 @@ static void start(HANDLE self) {
     }
     int a = detour(BASE_SITE, 8, (void *)stub_base);
     int b = detour(ENEMY_SITE, 9, (void *)stub_enemy);
-    install_update_hook(); install_hit_hook(); /* both roles: on the host they handle the proxy (0.30-0.35 had them on the client only) */
+    install_update_hook(); install_hit_hook(); install_car_hit_hook(); /* both roles: on the host they handle the proxy (0.30-0.35 had them on the client only) */
     if (!g_lobby_on && g_role == 0) install_player_hooks();
-    install_menu_hook();   /* 0.125: the host too (logging; g_block_menu is never set there) */
+    install_menu_hook();
+    install_state_hooks();   /* 0.233 */   /* 0.125: the host too (logging; g_block_menu is never set there) */
     install_aa_hook();
     install_cx_hooks();
     install_cxw_hook();
@@ -7899,6 +8978,8 @@ static void start(HANDLE self) {
     install_item_hooks();
     install_car_hook();
     if (g_trf_on) install_cnv_hook();
+    install_avi_hook();   /* 0.247 */
+    install_cc_guard();   /* 0.251 */
     install_cc_hook();
     install_sv_hook();
     if (g_ped_on) install_pedmodel_hook();
@@ -7916,6 +8997,16 @@ BOOL WINAPI DllMain(HANDLE self, u32 reason, void *reserved) {
         start(self);
     } else if (reason == 0 && g_log != (HANDLE)-1) { /* DLL_PROCESS_DETACH */
         summary("exit");
+        {   /* 0.263: the game quit by itself during a restart load (no exception): who called ExitProcess */
+            u32 *sp; __asm__ volatile("movl %%esp, %0" : "=r"(sp));
+            u32 shown = 0; put("EXIT: stack code addresses:");
+            for (u32 k = 0; k < 4096 && shown < 40; k++) {
+                if (IsBadReadPtr(sp + k, 4)) break;
+                u32 v = sp[k];
+                if ((v >= 0x00401000u && v < 0x00620000u) || (v >= 0x10001000u && v < 0x10200000u)) { put(" "); putx(v); shown++; }
+            }
+            put("\r\n");
+        }
         CloseHandle(g_log);
         g_log = (HANDLE)-1;
     }
