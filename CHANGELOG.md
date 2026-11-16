@@ -6,6 +6,26 @@ Dates come from NOTES.md where it gives them, otherwise from the file dates of t
 
 ---
 
+## 0.296 – 0.320: race mission (mise06-autodrom) (2026-11-16)
+- **Owner's result:** the story plays together up to the race mission. In the race only the host's race counts (the host must finish first); the client drives the track freely with the AI cars, without times.
+- **0.296 – 0.298** Race run (0x549E20, hook at 0x5A6CB1) logged; Skip race (pause result 0x23) counted as won; client death during the race ends it as failed (race-frame hook 0x5497E4); puppet unlinked before the race (host crash on the freed parent frame). Client's own RACING_MISSION6_START (0xA8) held.
+- **0.299 – 0.304** Several ways to move the client on after the host's win (0xA8 release with result 1, quick race ended on its first frame with unseen menus, own CHANGE_MISSION): the client's load still hung.
+- **0.305 – 0.310** SAMPLE / WAITDIAG diagnostics; racing cars no longer damage the proxy; host doesn't wait for the client at the race exit and the oslava fade; replayed CHANGE_MISSION passes the 0x46E953 wait; CMN1 sends every CHANGE_MISSION target (direct change fallback).
+- **0.311** **Cause of the "Please wait" hang:** the mission teardown runs GameDoneStart synchronously and the client's gate held its op -> endless loop. The gate never holds ownerless scripts (script+0x44 == 0).
+- **0.312** Race "damage and difficulty" dialog never shown (game defaults: Easy, damage on).
+- **0.313 – 0.315** RCM1: the host streams the AI race cars (from the race module list racer+0x238), the client interpolates them. *Race cars move on the client.*
+- **0.316 – 0.317** F3 in the race: ends it like Skip race and runs the normal Retry. Client loaded into the host's race car after Retry: put out (RACECAR); race-car slots dropped on epoch / reload.
+- **0.318** Race pause menu keeps the world running (DL patch at 0x54973E).
+- **0.319** Client race car "coopr_car" built beside the host's race car (RCC1), client seated in it.
+- **0.320** Client crash after a race Retry (host streamed freed fmv* cutscene actors): fmv* not streamed; NPC cache revalidated against the actor list.
+
+## 0.270 – 0.295: Clark motel, rescue Sam, dogs, second session, race car delivery (2026-11-16)
+- **0.270 – 0.271** Action-menu no-pause tried again on other call sites: the Pick up / Use menu needs the modal call (froze) -> reverted. **Dogs** (actor type 21, own class): host streams them (MDG1), client damage sent to the host (MDH1); collision boxes updated. No friendly fire from the host's shots at the proxy.
+- **0.272 – 0.283** Clark motel FordA parked at the pump after any early cutscene end (both sides); parked mission cars a player drove streamed by save (PCD). Rescue Sam: only the host's arrival counts, the host's lock is stepped over while > 6 m away, checkpoint = the script's frame with a 12 m circle, hint text on both (general host auto-move removed at the owner's request). Wall first-aid boxes ("lekarn*") run locally on the client.
+- **0.282 – 0.284** Second session in the same game: save receiver, lobby flags, car / NPC / dog caches and epoch state reset when back in the main menu.
+- **0.285 – 0.289** No client late-join skip for 60 s after a CHANGE_MISSION; SEATFIX skipped when the client drives; duplicate "Front" entry removed (b+0xEC); F10 during a checkpoint wait: on foot, 1.5 m from the other player.
+- **0.290 – 0.295** One-seat race car: the client is put out (ONESEAT); stale seat occupants freed (ENTRY2). Race car delivery to Bob: host's lock / dialogue held during the checkpoint wait, client placed next to the host (BOBTP). Effects of unregistered scripts found by owner name (bar back door CHANGE_MISSION reached the client).
+
 ## 0.253 – 0.269: taxi mission, Molotov Party, car doors (2026-11-15)
 - **0.253** *Confirmed: mission 2 (mise02a-taxi) reached safely on both; probe_0.252 = known-good base.* F10 (client): teleport to the host, 9 m behind its direction of travel, with the car.
 - **0.254** Car streams paused too long after a CHANGE_MISSION chain (pause now ends on a new epoch, 30 s). F10 on the host too. *Confirmed: cars visible at the Molotov Party start.*
