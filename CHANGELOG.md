@@ -6,6 +6,27 @@ Dates come from NOTES.md where it gives them, otherwise from the file dates of t
 
 ---
 
+## 0.346 – 0.370: missions 8 – 10, client saves (CLSAVE), crash fixes (2026-11-18)
+- **Owner's result:** the story plays together from the start up to "Visiting Rich People". Fixes continue.
+- **0.346 – 0.348** CSFOLLOW takes a passenger out first; chase-car glass / deform only on growth; mise08-mesto: no coop car (both start in "chev"); freed car slots dropped before reading.
+- **0.349 – 0.351** First-aid box effects not replayed; NPC holstered weapon fixed; greyed main-menu lines hidden in the lobby; player fire event (MFE1) forwarded; **trams** (TRM1, Railway actors) streamed; pool police car placement updates the simulation.
+- **0.352 – 0.355** mise09-prejimka "Samy" checkpoint (wounded Sam in the barn); AIC streams trucks; mise09-krajina Thompson ammo kept at 50 on both; client crash at the end of mise09-krajina fixed.
+- **0.356 – 0.363** **CLSAVE (CLS1):** the client's own Tommy (inventory, energy) stored with each host save as a .cl file and sent back on menu load; truck-bed fix (BEDFIX); door re-registration crash and SEATPLAN packet size (plan never reached the client since 0.338) fixed; inventory no-pause tried and reverted.
+- **0.364 – 0.365** Client crashes 0x57AF9F (NPC freed from a seat but left in the in-car state) fixed; NPC deaths that did not take on the client finished by an enemy hit.
+- **0.366 – 0.369** mise10-letiste (airport, Frank): CSZONE with the host's controls taken; client's own CAMERA_LOCK stepped over during replayed cutscenes; camera restored after cutscenes; cutscene pre-hold 25 m (8 m for "Animace 10.5").
+- **0.370** mise10-mesto "steal detector" (Thor side job) counts the client driving the car; HUD health refreshed after the CLSAVE take-over.
+
+## 0.321 – 0.345: race fail, race HUD, F6 help, chat, Sarah, hooligans (2026-11-17)
+- **0.321 – 0.323** Stale proxies' spheres off after a race Retry; client death in the race seen by the host (race fail -> team-down + Retry); **race panel** (time / lap / position) sent to the client (RHD1).
+- **0.324** **F6 co-op help** through the game's F1 text path (text table hook for custom ids).
+- **0.325 – 0.327** **Chat (CHT1):** T opens, Enter sends, keys polled in tick (ToAscii), game input blanked while open, left-aligned lines.
+- **0.328 – 0.333** mise06/07: bar compass frames, fade hold at the bar only in mise06-oslava, Sara camera / control release; up to 8 pedestrian managers and 64 slots each (city centre "manhatan people"); cutscene pre-hold until the client is within 15 m; double cutscene and executor re-run hangs (+0x64 cleared) fixed.
+- **0.334 – 0.337** Mission autosaves (0x81 / 0x82) replayed on the client; dialogue camera lock kept until DIALOG_END (signed timeout) + DLGTP; PCDOUT; client's own save folder "savecocl" (host crash on F3 loading the client's file on one PC).
+- **0.338** **Seat plan** after loads / Retry (SPL1, coopseat.txt): the driver at a CHANGE_MISSION drives again.
+- **0.339 – 0.341** Holds inside command blocks clear +0x64; all wait / vote texts moved to the game's HUD console, and to the top black bar during cutscenes.
+- **0.342** **Client deaths outside the race never reached the host:** PCD and DEAD packets shared the magic "MCD1"; PCD is "CPD1" now; death resent every 3 s while dark.
+- **0.343 – 0.345** Cutscene pre-hold before the fade (up to 40 ops); CSZONE: both within 10 m passes in every zone mode; doors the peer opened unlocked here; EFX owner fallback scans embedded scripts; DLGTP also on CAMERA_LOCK.
+
 ## 0.296 – 0.320: race mission (mise06-autodrom) (2026-11-16)
 - **Owner's result:** the story plays together up to the race mission. In the race only the host's race counts (the host must finish first); the client drives the track freely with the AI cars, without times.
 - **0.296 – 0.298** Race run (0x549E20, hook at 0x5A6CB1) logged; Skip race (pause result 0x23) counted as won; client death during the race ends it as failed (race-frame hook 0x5497E4); puppet unlinked before the race (host crash on the freed parent frame). Client's own RACING_MISSION6_START (0xA8) held.

@@ -4,7 +4,7 @@
 
 A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays the story as Tommy and runs every mission script. The second player joins the same mission and sees the same world, the same NPCs, cars and police, and can fight, drive and ride along.
 
-**Status:** 🚧 Work in progress, current build **probe 0.320**. Full development history in [CHANGELOG.md](CHANGELOG.md), detailed research log in [NOTES.md](games/mafia-the-city-of-lost-heaven/NOTES.md).
+**Status:** 🚧 Work in progress, current build **probe 0.370**. Full development history in [CHANGELOG.md](CHANGELOG.md), detailed research log in [NOTES.md](games/mafia-the-city-of-lost-heaven/NOTES.md).
 
 ---
 
@@ -25,8 +25,10 @@ A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays th
 - **Co-op HUD** (being tested): name and health over the other player's head, other player on the TAB map.
 - **Co-op saves** in `savecoop\` (being tested), separate from single-player saves.
 - **Checkpoints.** Client-first checkpoints count (detector / area fixes); the host holds the scene fade until both are in the checkpoint area.
-- **Keys.** F3 host Retry, F9 teleport to Salieri's bar, F10 teleport to the other player.
-- **Story progress.** Played together from a New Game up to the race mission without problems.
+- **Keys.** T chat, F3 host Retry, F6 co-op help, F9 teleport to Salieri's bar, F10 teleport to the other player.
+- **Story progress.** Playable together from a New Game up to "Visiting Rich People". Fixes continue.
+- **Chat and help.** T opens an in-game chat, F6 shows the co-op keys.
+- **Client saves.** Mission autosaves are written on both sides; the client's own inventory and health are kept with the host's saves (CLSAVE) and restored on load / Retry.
 - **Race mission.** Host authority: only the host's race counts (the host must finish first). The client gets its own race car beside the host's and drives freely with the AI cars (streamed from the host), without times. F3 restarts the race.
 - **Dogs** streamed from the host (being tested).
 - **Scene changes together.** The host waits at an exit until both players are there; the car you drove or rode in comes along through the load.
