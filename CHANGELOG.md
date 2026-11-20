@@ -6,6 +6,23 @@ Dates come from NOTES.md where it gives them, otherwise from the file dates of t
 
 ---
 
+## 0.406 – 0.438: missions 13 – 15, inventory / save sync, police sync (2026-11-20)
+- **Owner's result:** the story plays together from the start up to "Crème de la Crème"; only a few small issues are left in the earlier missions. Save system fully reworked today: the client's weapons and health are saved and stay in sync.
+- **0.406 – 0.410** CLSAVE restart bug (Thompson lost across mise13-mesto2 -> zradce) and take-over across a mission change fixed; cop cars sent every 50 ms (was 200 ms, 5 fps look); mise14-mesto sailor disguise (HUMAN_CHANGEMODEL sent) and guard search camera; mise14-parnik fade hold.
+- **0.411 – 0.416** GARAGE_CARMANAGER skipped on the client; stale previous-scene puppet in a car parked; stale peer car state; mise15-saliery Vincenzo's bomb (BMB1, client pickup held at its lock).
+- **0.417 – 0.426** mise15-mesto: Retry autosave 370, seating at "g_car_0", Sergio chase ("hudcou2") seating, host crash on a menu load with > 512 actors, cc_park of old coop cars, F10 in a car at the port checkpoint; mise15-pristav teleport and truck bed after the load.
+- **0.427 – 0.434** INV measurement; **inventory push / pop sync** across mission changes (church -> city keeps the client's weapons); SETMISSIONNUMBER replayed; .cl chain after a menu load; F3 no longer empties the client's inventory (own autosave order); roadblock cop crash 0x57AF9F swept.
+- **0.435 – 0.438** **Police sync:** no "army" of extra roadblock cops (one pool per host roadblock); PSE1 seats pool cops in the host's police cars; corepoli_* traffic police cars streamed; orphan police cars hidden; cars keyed by host pointer (the game renames road_bl_C_* -> corepoli_* when cops get back in: no more clone cars).
+
+## 0.371 – 0.405: missions 11 – 13, client car saves, 5 fps fix (2026-11-19)
+- **0.371 – 0.374** SEATPLAN only when the scene began with me seated; roadblock call resent every 5 s; pending client-car request dropped at CHANGE_MISSION (mise11-vila end); friend NPCs held at the last host position when not streamed.
+- **0.375** **Exit crash** (LS3DF+0x5AC2E in the game's shutdown, ~half of all exits) handled; mise12-garage barricade cars (PCD), garage hint (GHINT).
+- **0.376 – 0.380** Garage hint in the HUD lines; CSZONE text / area tests with the camera (AREAFIX); empty CLSAVE snapshots keep current weapons; fordtFor2 at the garage; garage exit circle 60 m; checkpoint text behind script fades.
+- **0.381 – 0.389** **CLCAR:** the client's car kept with each save (.cc next to the .cl); RETRYCC faster; client crash 0x47C092 in the road-path search during the truck chase; host crash after F3 in car_tick; Paulie seated in the truck (mesto_paulie_tick).
+- **0.390 – 0.394** **5 fps after several Retries:** the client's truck "ForApic" collected thousands of crate children per Retry; fixed. Sam / Paulie / warehouse crash link fixed (*confirmed by the owner*).
+- **0.395 – 0.401** mise13-mesto client car (M13CC) after the start cutscene; seated friends' HUD health; **traffic at the restaurant** (own spawn blocked: *confirmed*); carry_onfoot_tick; no coop_car inside the restaurant.
+- **0.402 – 0.405** Checkpoint eject at mission changes; mise13-zradce client teleport, the traitor's window jump animation skipped on the client.
+
 ## 0.346 – 0.370: missions 8 – 10, client saves (CLSAVE), crash fixes (2026-11-18)
 - **Owner's result:** the story plays together from the start up to "Visiting Rich People". Fixes continue.
 - **0.346 – 0.348** CSFOLLOW takes a passenger out first; chase-car glass / deform only on growth; mise08-mesto: no coop car (both start in "chev"); freed car slots dropped before reading.
