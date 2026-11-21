@@ -19,3 +19,18 @@ EXPORTS
   Sleep@4
   CreateMutexA@12
   GetLastError@0
+  AddVectoredExceptionHandler@8
+  GetPrivateProfileStringA@24
+  WritePrivateProfileStringA@16
+  GetCurrentThreadId@0
+  LoadLibraryA@4
+  GetProcAddress@8
+  CreateDirectoryA@8
+  CopyFileA@12
+  GetFileSize@8
+  ReadFile@20
+  TerminateProcess@8
+  OpenThread@12
+  SuspendThread@4
+  GetThreadContext@8
+  ResumeThread@4

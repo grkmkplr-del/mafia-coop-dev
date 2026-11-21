@@ -7,3 +7,4 @@ EXPORTS
   recvfrom@24
   ioctlsocket@12
   setsockopt@20
+  closesocket@4

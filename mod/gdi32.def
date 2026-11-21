@@ -1,0 +1,6 @@
+LIBRARY gdi32.dll
+EXPORTS
+  GetStockObject@4
+  SetBkMode@8
+  SetTextColor@8
+  TextOutA@20

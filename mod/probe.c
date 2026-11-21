@@ -345,6 +345,8 @@ static void m16_bridge_hold(u32 now);
 static void apd_send(u32 now);
 static int is_polcar_model(const char *b);
 static u32 g_bridge_t, g_bridge_end; static float g_bridge_e;   /* 0.447 */
+static u32 g_god_t; static float g_god_e;   /* 0.458: mise17-vezeni sewer drop: both players kept alive 15 s */
+#define GOD_MS 15000u
 static int g_cm_m16k;   /* 0.445: this CHANGE_MISSION is mise16-mesto -> mise16-krajina (the chase of Morello goes on) */
 static int g_cls_menu_cl, g_cls_menu_cm;   /* 0.432: host: the menu-loaded save had a .cl / a mission change since */
 static int g_cls_have_own;   /* 0.406: g_cls_have is my own snapshot from a save (not the host's .cl on a menu load) */
@@ -378,6 +380,8 @@ static int peer_drives(u32 car, u32 now);
 static void speed_scan(u32 now, u32 m, u32 me);   /* 0.238 */
 static u32 g_miss_hash, g_miss_t, g_pc_car, g_pc_hash, g_pc_try_t; static float g_miss_pos[3], g_miss_rot[4];
 static int zone_hold(void);
+static int vezeni_exit(u8 *script);   /* 0.458 */
+static void god_hold(u32 now);   /* 0.458 */
 static u32 g_csz_both_t;   /* 0.422: when a checkpoint fade last found both players there */
 static u32 g_scene_gen;                  /* 0.197: +1 on every scene change (a garage -> city load keeps the mission pointer) */
 static void car_diff_log(const char *what, const u8 *a, const u8 *b, u32 len);
@@ -731,6 +735,7 @@ static void tick(void) {
         pol_stat_tick(now);   /* 0.436 */
         carnear_tick(now);   /* 0.446 */
         m16_bridge_hold(now);   /* 0.447 */
+        god_hold(now);   /* 0.458 */
         apd_send(now);   /* 0.450 */
         if (g_role == 1) grg_tick();   /* 0.411 */
         bmb_tick();   /* 0.415 */
@@ -957,6 +962,19 @@ void __cdecl on_base(u8 *script, u32 *instr) {
         /* 0.447 (user): the bridge cutscene ("load animace 16.3": RECLOAD 44 / RECLOADFULL 45): the client, seated in the
            host's car, died ~9 s into it (energy 0, nothing in the log; the host in the same car lived). From its start the
            client is kept alive: hits on my Tommy refused (player_hit) and its energy held (m16_bridge_hold). */
+        /* 0.458 (user): mise17-vezeni, the prison: the gate is shut, "vlezeni do kanalu" takes the host down the sewer
+           (person_playanim "tomlezedokanalu.i3d", ip 31). The client has no animation and just drops into the sewer,
+           losing a lot of health. From the script's first ops (ip 26..40: inventory push, the drop, the anim) both
+           players are kept alive for 15 s (hits refused in player_hit, energy held in god_hold). Host: its own run;
+           client: the host's replay. */
+        if ((g_role == 0 ? !g_replaying : g_replaying) && (!g_god_t || GetTickCount() - g_god_t > GOD_MS + 5000u)) {
+            u32 gip = *(u32 *)(script + 0x1C);
+            if (gip >= 26 && gip <= 40 && lstrcmpiA(script_owner_name(script), "vlezeni do kanalu") == 0) {
+                u32 g0 = rdf(0x0063788Cu), m0 = g0 ? rdf(g0 + 0x24) : 0, me0 = m0 ? rdf(m0 + 0xE4) : 0;
+                if (me0) { g_god_e = *(float *)(me0 + 0x644); g_god_t = GetTickCount() | 1;
+                    put("GOD: the sewer drop (vlezeni do kanalu ip "); putn(gip); put(" op "); putx(op); put("): my Tommy is kept alive for 15 s (energy "); putf(g_god_e); put(")\r\n"); }
+            }
+        }
         if (g_role == 1 && (op == 44 || op == 45) && lstrcmpiA(script_owner_name(script), "load animace 16.3") == 0 && !g_bridge_t) {
             u32 g0 = rdf(0x0063788Cu), m0 = g0 ? rdf(g0 + 0x24) : 0, me0 = m0 ? rdf(m0 + 0xE4) : 0;
             if (me0) { g_bridge_e = *(float *)(me0 + 0x644); g_bridge_t = GetTickCount() | 1; g_bridge_end = 0; put("BRIDGE: the bridge cutscene: my Tommy is kept alive through it (energy "); putf(g_bridge_e); put(")\r\n"); }
@@ -1117,7 +1135,7 @@ void __cdecl on_base(u8 *script, u32 *instr) {
     if ((op == 44 || op == 45) && !g_replaying && cs_hold(op)) { *(u8 *)(script + 0x64) = 0; tick(); g_gate_now = 1; return; }   /* 0.155: RECLOAD / RECLOADFULL waits for the other player */
     /* 0.197: CHANGE_MISSION (52, e.g. the garage exit -> the city) runs on the host only once both players are together */
     /* 0.306: the race's own scene exit (xvlajka2 -> mise06-oslava) does not wait for both: host authority in the race */
-    if (op == 52 && g_role == 0 && !g_replaying && lstrcmpiA(script_owner_name(script), "xvlajka2") != 0 && lstrcmpiA(script_owner_name(script), "animace_oslava") != 0 && lstrcmpiA(script_owner_name(script), "load mise16-krajina") != 0 /* 0.445: the client is seated in my car instead */ && zone_hold()) { *(u8 *)(script + 0x64) = 0; tick(); g_gate_now = 1; return; }
+    if (op == 52 && g_role == 0 && !g_replaying && lstrcmpiA(script_owner_name(script), "xvlajka2") != 0 && lstrcmpiA(script_owner_name(script), "animace_oslava") != 0 && lstrcmpiA(script_owner_name(script), "load mise16-krajina") != 0 /* 0.445: the client is seated in my car instead */ && !vezeni_exit(script) && zone_hold()) { *(u8 *)(script + 0x64) = 0; tick(); g_gate_now = 1; return; }
     if (0 && (op == 0x81 || op == 0x82) && g_role == 0 && !g_replaying && g_race_post_t && GetTickCount() - g_race_post_t < 600000 && instr[1] && !IsBadReadPtr((void *)instr[1], 4)) {
         /* 0.310: the first autosave after the race (mise06-mesto "autosave": 5110): once written (0x6072F0, file index
            arg - 5000) it is sent to the client, which is stuck on "Please wait" and loads it the Retry way */
@@ -3199,6 +3217,10 @@ static void THISCALL player_update(u32 self, u32 dt) {
 }
 static u32 THISCALL player_hit(u32 self, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, u32 a8, u32 a9) {
     if (g_proxy && self == g_proxy) return human27_hit(self, a2, a3, a4, a5, a6, a7, a8, a9); /* forwarding branch */
+    if (g_god_t && GetTickCount() - g_god_t < GOD_MS) {   /* 0.458: the sewer drop */
+        static u32 nl; if (nl++ < 20) { put("GOD: a hit on my Tommy refused, type "); putn(a2); put(" dmg_raw "); putx(a6); put("\r\n"); }
+        return 1;
+    }
     if (g_role == 1 && g_bridge_t) {   /* 0.447 */
         static u32 nl; if (nl++ < 20) { put("BRIDGE: a hit on my Tommy refused, by \""); putsafe(a7 && okp(a7, 0x70) ? frame_name(rdf(a7 + 0x68)) : "?", 24); put("\" type "); putn(a2); put(" dmg_raw "); putx(a6); put("\r\n"); }
         return 1;
@@ -3459,6 +3481,11 @@ static void death_tick(u32 mission, u32 player) {
     if (g_role != 1 || g_sock == 0xFFFFFFFFu) return;
     float en = *(float *)(player + 0x644);
     if (en > 0.0f) { if (g_dead_sent_for == player) g_dead_sent_for = 0; return; }
+    if (g_god_t && GetTickCount() - g_god_t < GOD_MS && g_god_e > 0.0f && g_dead_sent_for != player) {   /* 0.458: the sewer drop */
+        *(float *)(player + 0x644) = g_god_e;
+        static u32 nl; if (nl++ < 10) { put("GOD: my Tommy hit 0 energy in the sewer drop: energy put back, no death sent\r\n"); }
+        return;
+    }
     if (g_bridge_t && g_bridge_e > 0.0f && g_dead_sent_for != player) {   /* 0.447: the bridge cutscene: back to life, not reported */
         *(float *)(player + 0x644) = g_bridge_e;
         static u32 nl; if (nl++ < 10) { put("BRIDGE: my Tommy hit 0 energy in the cutscene (state "); putn(rdf(player + 0x40C)); put("): energy put back, no death sent\r\n"); }
@@ -7120,6 +7147,14 @@ static void install_cs_hook(void) {
    or not at all when the client rode with the host (it rides in the host's car, as the seat rules already do). */
 #define ZONE_R 10.0f   /* 0.198: 25 m let a player standing at the back of the garage count as "here" */
 static u32 g_zone_t, g_zone_last, g_zone_dist;
+/* 0.458 (user): mise17-vezeni, the sewer: the host climbs the far ladder, "load mise17-vezeni" fades both to black and
+   reaches CHANGE_MISSION; the client was 43 m away (it had dropped into the sewer elsewhere) and could not move in the
+   black: "Both players must be at the exit" for ever. The new scene places both anyway: that exit does not wait. */
+static int vezeni_exit(u8 *script) {
+    if (lstrcmpiA(script_owner_name(script), "load mise17-vezeni") != 0) return 0;
+    static u32 lg; if (GetTickCount() - lg > 5000) { lg = GetTickCount(); put("ZONE: mise17-vezeni sewer exit: the scene change does not wait for the client\r\n"); }
+    return 1;
+}
 static int zone_hold(void) {
     /* 0.422 (user): mise15-mesto, the port: both met at the checkpoint, its fade moved the host 129 m on, then the scene
        exit waited for both within 10 m (the client in the dark could not walk there). Within 30 s of such a meeting the
@@ -10068,6 +10103,17 @@ static void carnear_tick(u32 now) {
         }
     }
     (void)ndumps;
+}
+static void god_hold(u32 now) {   /* 0.458: both sides */
+    if (!g_god_t) return;
+    if (now - g_god_t > GOD_MS) { g_god_t = 0; put("GOD: 15 s over\r\n"); return; }
+    u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0;
+    if (!me) return;
+    float e = *(float *)(me + 0x644);
+    if (e < g_god_e && e > -1000.0f) {
+        static u32 nl; if (nl++ < 20) { put("GOD: my energy "); putf(e); put(" -> back to "); putf(g_god_e); put(" state "); putn(rdf(me + 0x40C)); put("\r\n"); }
+        *(float *)(me + 0x644) = g_god_e;
+    }
 }
 static void m16_bridge_hold(u32 now) {
     if (!g_bridge_t || g_role != 1) return;
@@ -13211,7 +13257,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    put("coop_probe 0.457 pid="); putn(GetCurrentProcessId());
+    put("coop_probe 0.458 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);

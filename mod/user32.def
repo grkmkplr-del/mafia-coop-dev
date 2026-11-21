@@ -3,3 +3,25 @@ EXPORTS
   FindWindowExA@16
   GetWindowThreadProcessId@8
   SetWindowPos@28
+  BeginPaint@8
+  CreateWindowExA@48
+  DefWindowProcA@16
+  DestroyWindow@4
+  DispatchMessageA@4
+  EndPaint@8
+  FillRect@12
+  GetAsyncKeyState@4
+  GetClientRect@8
+  GetForegroundWindow@0
+  GetWindowRect@8
+  PeekMessageA@20
+  RegisterClassA@4
+  ShowWindow@8
+  TranslateMessage@4
+  SetWindowTextA@8
+  EnableWindow@8
+  SetWindowLongA@12
+  GetKeyState@4
+  MapVirtualKeyA@8
+  ToAscii@20
+  CallWindowProcA@20
