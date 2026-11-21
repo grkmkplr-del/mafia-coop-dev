@@ -4,7 +4,7 @@
 
 A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays the story as Tommy and runs every mission script. The second player joins the same mission and sees the same world, the same NPCs, cars and police, and can fight, drive and ride along.
 
-**Status:** 🚧 Work in progress, current build **probe 0.438**. Full development history in [CHANGELOG.md](CHANGELOG.md), detailed research log in [NOTES.md](games/mafia-the-city-of-lost-heaven/NOTES.md).
+**Status:** 🚧 Work in progress, current build **probe 0.457**. Full development history in [CHANGELOG.md](CHANGELOG.md), detailed research log in [NOTES.md](games/mafia-the-city-of-lost-heaven/NOTES.md).
 
 ---
 

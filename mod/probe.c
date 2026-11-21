@@ -301,6 +301,8 @@ static void grg_recv(void *buf, int len);
 static void grg_tick(void);
 static void bmb_tick(void);
 static void mnr_tick(void);
+#define APD_MAGIC 0x31445041u /* "APD1" 0.450: host -> client, an airplane's two engine healths (mise16-letiste) */
+static void apd_recv(void *buf, int len);
 #define PSE_MAGIC 0x31455350u /* "PSE1" 0.437: host -> client, which pool cop sits in which police car, which seat */
 static void pse_recv(void *buf, int len);
 #define RBC_MAGIC 0x3143524Du /* "MRC1": host -> client, a roadblock car (road_bl_C_*) shown / placed */
@@ -337,6 +339,13 @@ static void putf(float f);
 static void carry_recv(void *buf, int len);
 static void carry_tick(u32 me, u32 now);
 static void carry_freeze(const char *why);
+static void krajina_seat_tick(u32 me, u32 now);
+static void carnear_tick(u32 now);
+static void m16_bridge_hold(u32 now);
+static void apd_send(u32 now);
+static int is_polcar_model(const char *b);
+static u32 g_bridge_t, g_bridge_end; static float g_bridge_e;   /* 0.447 */
+static int g_cm_m16k;   /* 0.445: this CHANGE_MISSION is mise16-mesto -> mise16-krajina (the chase of Morello goes on) */
 static int g_cls_menu_cl, g_cls_menu_cm;   /* 0.432: host: the menu-loaded save had a .cl / a mission change since */
 static int g_cls_have_own;   /* 0.406: g_cls_have is my own snapshot from a save (not the host's .cl on a menu load) */
 static u32 g_cls_have_t;
@@ -353,6 +362,8 @@ static void reseat_tick(u32 me, u32 now);           /* 0.201 */
 static u32 g_reseat_t;
 static u32 g_keep_mode, g_retry_cc_t; static char g_keep_model[40], g_keep_cname[32], g_last_wheel[32], g_retry_wheel[32];   /* 0.211: my last car at the wheel, and that at a Retry */   /* 0.202: the client's garage choice, for Retries in the next scene */
 static void retry_cc_tick(u32 me, u32 now);
+static void ej_arm(u32 sc, const char *why);   /* 0.439 */
+static void ej_tick(u32 me, u32 now);
 static void host_retry_key(u32 now, u32 m, u32 me);   /* 0.237 */
 static void bar_tp_key(u32 now, u32 m, u32 me);   /* 0.245 */
 static void cs_follow_tp(u32 now, u32 me);   /* 0.250 */
@@ -703,12 +714,14 @@ static void tick(void) {
         if (m && p) pc_tick(m, p, now);
         if (m && p) reseat_tick(p, now);
         if (m && p) retry_cc_tick(p, now);
+        if (m && p) ej_tick(p, now);   /* 0.439 */
         if (m && p) m13_cc_tick(p, now);   /* 0.394 */
         friend_hud_tick(now);   /* 0.397 */
         if (m && p) carry_onfoot_tick(p, now);   /* 0.399 */
         if (m && p) restaurace_car_tick(p, now);   /* 0.398 */
         if (m && p && g_role == 1) zradce_tp_tick(p, now);   /* 0.403 */
         if (m && p && g_role == 1) posledni_seat_tick(p, now);   /* 0.417 */
+        if (m && p && g_role == 1) krajina_seat_tick(p, now);   /* 0.445 */
         if (m && p && g_role == 1) chase_car_tick(p, now);   /* 0.418 */
         if (m && p && g_role == 1) pristav_tp_tick(p, now);   /* 0.423 */
         if (m && p) pristav_truck_tick(p, now);   /* 0.424 */
@@ -716,6 +729,9 @@ static void tick(void) {
         inv_scene_tick(now);   /* 0.427 */
         incar_nocar_sweep(now);   /* 0.434 */
         pol_stat_tick(now);   /* 0.436 */
+        carnear_tick(now);   /* 0.446 */
+        m16_bridge_hold(now);   /* 0.447 */
+        apd_send(now);   /* 0.450 */
         if (g_role == 1) grg_tick();   /* 0.411 */
         bmb_tick();   /* 0.415 */
         mnr_tick();   /* 0.430 */
@@ -933,6 +949,29 @@ void __cdecl on_base(u8 *script, u32 *instr) {
     if (op == 9 && g_role == 0 && !g_replaying) area_fix(script, instr);   /* 0.235 */
     if (op == 9 && !g_replaying) prijezd_fix(script, instr);   /* 0.393 */
     if (op == 0x1A) { g_1a_script = script; g_1a_ip = *(u32 *)(script + 0x1C); }   /* 0.234 */
+    {   /* 0.444 (user, test): mise16-krajina, Morello's route. Its driver "civil" (event 1, sent by "rozhodnuti cesty
+           morella" when it comes within 30 m) rolls "rnd 0, 11" (0..10); "if flt[0] < 7" -> airport (load mise16-letiste),
+           else on to the bridge (load animace 16.3). M16_ROUTE 1: the roll is made 10 (bridge always), 2: 0 (airport
+           always), 0: the game's own roll. Set right before the IF that follows the RND. */
+#define M16_ROUTE 0
+        /* 0.447 (user): the bridge cutscene ("load animace 16.3": RECLOAD 44 / RECLOADFULL 45): the client, seated in the
+           host's car, died ~9 s into it (energy 0, nothing in the log; the host in the same car lived). From its start the
+           client is kept alive: hits on my Tommy refused (player_hit) and its energy held (m16_bridge_hold). */
+        if (g_role == 1 && (op == 44 || op == 45) && lstrcmpiA(script_owner_name(script), "load animace 16.3") == 0 && !g_bridge_t) {
+            u32 g0 = rdf(0x0063788Cu), m0 = g0 ? rdf(g0 + 0x24) : 0, me0 = m0 ? rdf(m0 + 0xE4) : 0;
+            if (me0) { g_bridge_e = *(float *)(me0 + 0x644); g_bridge_t = GetTickCount() | 1; g_bridge_end = 0; put("BRIDGE: the bridge cutscene: my Tommy is kept alive through it (energy "); putf(g_bridge_e); put(")\r\n"); }
+        }
+        static u8 *rnd_sc;
+        if (M16_ROUTE && op == 10 && !g_replaying && lstrcmpiA(script_owner_name(script), "civil") == 0) rnd_sc = script;
+        else if (rnd_sc && script == rnd_sc && op != 10) {
+            rnd_sc = 0;
+            u32 fl = rd((u32)script + 0x48);
+            if (fl && rd((u32)script + 0x4C) >= 1 && !IsBadReadPtr((void *)fl, 4)) {
+                float was = *(float *)fl; *(float *)fl = M16_ROUTE == 1 ? 10.0f : 0.0f;
+                put("M16ROUTE: Morello's roll "); putf(was); put(M16_ROUTE == 1 ? " -> 10: the bridge\r\n" : " -> 0: the airport\r\n");
+            }
+        }
+    }
     if (0 && (op == 138 || op == 377) && instr[1] && !IsBadReadPtr((void *)instr[1], 8)) {   /* 0.238 diagnostic: POLICEMANAGER_SETSPEED / POLICE_SPEED_FACTOR */
         static u32 n; if (n++ < 40) { const u32 *a = (const u32 *)instr[1]; put("SPEEDOP "); putn(op); put(" args "); putx(a[0]); put(" "); putx(a[1]); put(" ("); putf(*(const float *)&a[0]); put(" "); putf(*(const float *)&a[1]); put(")\r\n"); }
     }
@@ -1078,7 +1117,7 @@ void __cdecl on_base(u8 *script, u32 *instr) {
     if ((op == 44 || op == 45) && !g_replaying && cs_hold(op)) { *(u8 *)(script + 0x64) = 0; tick(); g_gate_now = 1; return; }   /* 0.155: RECLOAD / RECLOADFULL waits for the other player */
     /* 0.197: CHANGE_MISSION (52, e.g. the garage exit -> the city) runs on the host only once both players are together */
     /* 0.306: the race's own scene exit (xvlajka2 -> mise06-oslava) does not wait for both: host authority in the race */
-    if (op == 52 && g_role == 0 && !g_replaying && lstrcmpiA(script_owner_name(script), "xvlajka2") != 0 && lstrcmpiA(script_owner_name(script), "animace_oslava") != 0 && zone_hold()) { *(u8 *)(script + 0x64) = 0; tick(); g_gate_now = 1; return; }
+    if (op == 52 && g_role == 0 && !g_replaying && lstrcmpiA(script_owner_name(script), "xvlajka2") != 0 && lstrcmpiA(script_owner_name(script), "animace_oslava") != 0 && lstrcmpiA(script_owner_name(script), "load mise16-krajina") != 0 /* 0.445: the client is seated in my car instead */ && zone_hold()) { *(u8 *)(script + 0x64) = 0; tick(); g_gate_now = 1; return; }
     if (0 && (op == 0x81 || op == 0x82) && g_role == 0 && !g_replaying && g_race_post_t && GetTickCount() - g_race_post_t < 600000 && instr[1] && !IsBadReadPtr((void *)instr[1], 4)) {
         /* 0.310: the first autosave after the race (mise06-mesto "autosave": 5110): once written (0x6072F0, file index
            arg - 5000) it is sent to the client, which is stuck on "Please wait" and loads it the Retry way */
@@ -1088,6 +1127,7 @@ void __cdecl on_base(u8 *script, u32 *instr) {
     if (op == 52 && g_role == 0 && !g_replaying) cmn_send(instr);   /* 0.308 */
     if (g_role == 0 && !g_replaying && *(u32 *)(script + 0x1C) == 13 && lstrcmpiA(script_owner_name(script), "prevlek") == 0) { g_costume_t = GetTickCount() | 1; put("COSTUME: my HUMAN_CHANGEMODEL (prevlek): the puppet is made again\r\n"); }   /* 0.407 */
     if (op == 52 && (g_role == 0 ? !g_replaying : (g_replaying || script == g_race_go_script))) {   /* 0.299: or my own race script after the host won */
+        g_cm_m16k = lstrcmpiA(script_owner_name(script), "load mise16-krajina") == 0;   /* 0.445 */
         {   const char *on = script_owner_name(script); g_cm_garage_exit = on && !IsBadReadPtr(on, 8) && on[0] == 'l' && on[1] == 'o' && on[2] == 'a' && on[3] == 'd' && on[4] == ' ' && on[5] == 'd' && on[6] == 'o' && on[7] == ' '; }   /* 0.402 */
         carry_freeze(g_role == 0 ? "CHANGE_MISSION here" : "the host's CHANGE_MISSION");
         /* 0.252: client crash after the mise02a-taxi load: 0x429679 in 0x429580 (car doors) on the old mission's "taxi"
@@ -1155,7 +1195,10 @@ void __cdecl on_base(u8 *script, u32 *instr) {
            mise07-sara: the client's own Sara script locked its camera on Sara (looktoactor 0,1,1) in the 3 s before the
            gate froze it, and never got to its release; the host's release now comes over. The locking forms stay local. */
         int *ag = (int *)instr[1];
-        if ((op == 0x52 && ag[1] < 0) || (op == 0x5F && ag[0] == 0)) eff_send(script, op);
+        /* 0.456: the game's handler (0x46F876) releases when the target index is < 0 OR >= the script's actor count
+           (+0x5C): mise17-mesto Lucas "human_looktoactor 1" (Tommy's camera off Lucas after the dialogue) has such an index
+           and was never sent: the client's camera stayed on Lucas while it could walk again. */
+        if ((op == 0x52 && (ag[1] < 0 || ag[1] >= (int)rd((u32)script + 0x5C))) || (op == 0x5F && ag[0] == 0)) eff_send(script, op);
     }
     if (g_role == 0 && op < 0x190 && (EFFECT_OPS[op >> 3] >> (op & 7) & 1) && g_eff_lines < EFF_LIMIT) {
         g_eff_lines++;
@@ -1511,6 +1554,7 @@ static void net_rx(u32 now) {
         if (magic == RB_MAGIC) { rb_recv(rbuf, n); continue; }
         if (magic == RBC_MAGIC) { rbc_recv(rbuf, n); continue; }
         if (magic == PSE_MAGIC) { pse_recv(rbuf, n); continue; }
+        if (magic == APD_MAGIC) { apd_recv(rbuf, n); continue; }
         if (magic == GRG_MAGIC) { grg_recv(rbuf, n); continue; }
         if (magic == MNR_MAGIC) { if (g_role == 1 && n == 12) g_mnr_rx = ((int *)rbuf)[2]; continue; }
         if (magic == BMB_MAGIC) { if (g_role == 1 && n == 8) g_bmb_rx = GetTickCount() | 1; continue; }
@@ -2210,6 +2254,10 @@ static void eff_apply_queue(void) {
         else if (e->op == 0x78 && g_dlgtp_t) { g_dlgtp_t = 0; put("DLGTP: the host's camera is free again\r\n"); }
         if (e->op == 0x4E) dialog_start();   /* 0.207: DIALOG_BEGIN */
         if (e->op == 0x4F) dialog_end("DIALOG_END");
+        if (e->op == 0x4F && lstrcmpiA(e->name, "Lucas") == 0) {   /* 0.456 (user): the Lucas dialogue: my camera off him too */
+            u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0;
+            if (me) { ((void(THISCALL *)(u32))0x0057A560u)(me); put("DIALOG: Lucas: my look / camera released\r\n"); }
+        }
     }
 }
 
@@ -2619,6 +2667,7 @@ static void menu_retry_check(u32 r) {
     for (int k = 0; k < 3; k++) g_retry_pos[k] = f ? ((float *)(f + 0x40))[k] : 0;
     put("epoch: host picked Retry in the game-over menu from "); putx(g_menu_caller); put("\r\n");
     if (g_keep_mode == 2 && g_keep_model[0]) g_retry_cc_t = GetTickCount() | 1;   /* 0.204: also my own game-over menu */
+    ej_arm(g_scene_t, "Retry");
     for (int k = 0; k < 32; k++) g_retry_wheel[k] = g_last_wheel[k];   /* 0.211 */
 }
 /* 0.237: F4 = Retry for the host, any time in a mission (no failure needed): the same as picking Retry in the game-over
@@ -2661,6 +2710,7 @@ static void host_retry_key(u32 now, u32 m, u32 me) {
     g_retry_pending = now ? now : 1;
     for (int k = 0; k < 3; k++) g_retry_pos[k] = f ? ((float *)(f + 0x40))[k] : 0;
     if (g_keep_mode == 2 && g_keep_model[0]) g_retry_cc_t = now | 1;
+    ej_arm(g_scene_t, "Retry");
     for (int k = 0; k < 32; k++) g_retry_wheel[k] = g_last_wheel[k];
     *(u8 *)(m + 0x3665) = 0; *(u32 *)(m + 0x48) = 3;
     cars_forget_all();   /* 0.386: at once (the reload frees the cars this very tick; the "Retry seen" step comes a tick later) */
@@ -2872,6 +2922,7 @@ static void status_tick(u32 now, u32 player) {
             for (int k = 0; k < 3; k++) g_retry_pos[k] = f ? ((float *)(f + 0x40))[k] : 0;
             put("epoch: host Retry seen (mission+0x48 = 3)\r\n");
             if (g_keep_mode == 2 && g_keep_model[0]) g_retry_cc_t = GetTickCount() | 1;   /* 0.202 */
+            ej_arm(g_scene_t, "Retry");
             for (int k = 0; k < 32; k++) g_retry_wheel[k] = g_last_wheel[k];   /* 0.211 */
             coop_hide_old("Retry");
             cars_forget_all();   /* 0.191: the reload frees cars (the coop car) while the player pointer stays */
@@ -2915,7 +2966,7 @@ static void status_recv(void *buf, int len) {
             /* The mission loop 0x5BE750 reads mission+0x48 each frame: 1 = leave the mission (passed: the caller loads the
                next one; failed: back out of the game), 3 = clear game+0x70/+0x74 and 0x606150 (this 0x6D4628) = load the
                last autosave "savegame\\mafia%03d.%03d", which is what Retry does. */
-            if (m) { *(u8 *)(m + 0x3665) = 0; *(u32 *)(m + 0x48) = 3; g_reload_t = GetTickCount(); if (!g_reload_t) g_reload_t = 1; put("restart: host is back, loading the last autosave like Retry (mission+0x48 = 3)\r\n"); if (g_keep_mode == 2 && g_keep_model[0]) g_retry_cc_t = GetTickCount() | 1; coop_hide_old("restart"); cars_forget_all(); }
+            if (m) { *(u8 *)(m + 0x3665) = 0; *(u32 *)(m + 0x48) = 3; g_reload_t = GetTickCount(); if (!g_reload_t) g_reload_t = 1; ej_arm(g_scene_t, "restart"); put("restart: host is back, loading the last autosave like Retry (mission+0x48 = 3)\r\n"); if (g_keep_mode == 2 && g_keep_model[0]) g_retry_cc_t = GetTickCount() | 1; coop_hide_old("restart"); cars_forget_all(); }
         }
     }
 }
@@ -3148,6 +3199,10 @@ static void THISCALL player_update(u32 self, u32 dt) {
 }
 static u32 THISCALL player_hit(u32 self, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, u32 a8, u32 a9) {
     if (g_proxy && self == g_proxy) return human27_hit(self, a2, a3, a4, a5, a6, a7, a8, a9); /* forwarding branch */
+    if (g_role == 1 && g_bridge_t) {   /* 0.447 */
+        static u32 nl; if (nl++ < 20) { put("BRIDGE: a hit on my Tommy refused, by \""); putsafe(a7 && okp(a7, 0x70) ? frame_name(rdf(a7 + 0x68)) : "?", 24); put("\" type "); putn(a2); put(" dmg_raw "); putx(a6); put("\r\n"); }
+        return 1;
+    }
     return ((u32(THISCALL *)(u32, u32, u32, u32, u32, u32, u32, u32, u32))g_phit_orig)(self, a2, a3, a4, a5, a6, a7, a8, a9);
 }
 static void install_player_hooks(void) {
@@ -3404,6 +3459,11 @@ static void death_tick(u32 mission, u32 player) {
     if (g_role != 1 || g_sock == 0xFFFFFFFFu) return;
     float en = *(float *)(player + 0x644);
     if (en > 0.0f) { if (g_dead_sent_for == player) g_dead_sent_for = 0; return; }
+    if (g_bridge_t && g_bridge_e > 0.0f && g_dead_sent_for != player) {   /* 0.447: the bridge cutscene: back to life, not reported */
+        *(float *)(player + 0x644) = g_bridge_e;
+        static u32 nl; if (nl++ < 10) { put("BRIDGE: my Tommy hit 0 energy in the cutscene (state "); putn(rdf(player + 0x40C)); put("): energy put back, no death sent\r\n"); }
+        return;
+    }
     if (g_dead_sent_for == player) {
         /* 0.342: still dead and dark, the host has not answered: the death again every 3 s */
         static u32 rs; u32 now = GetTickCount();
@@ -7183,6 +7243,29 @@ static void carry_freeze(const char *why) {
     if (g_carry_t && now - g_carry_t < 5000) return;   /* once per change */
     int pf = g_peer_mode_t && now - g_peer_mode_t < 3000;
     g_carry_my = g_my_mode; g_carry_peer = pf ? g_peer_mode : 0;
+    /* 0.445 (user): mise16-mesto -> mise16-krajina: the next scene starts with the chase going on (the car moving). The
+       client, put on foot by 0.402 or left behind, fell through the world there. Now the client is seated in the host's
+       car right before the change, any free seat but the wheel (out of its own car the CC way: 0x41D810 then 0x57E020),
+       and rides along into the next scene (carry mode 1). The host's scene exit no longer waits for both there. */
+    if (g_cm_m16k) {
+        if (g_role == 1) {
+            u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0, hc = g_peer_car;
+            if (me && *(float *)(me + 0x644) > 0.0f && hc && now - g_peer_car_t < 3000 && okp(hc, 0x2300) && rdf(hc) == 0x00623618u && rdf(me + 0x98) != hc) {
+                u32 b = rdf(hc + 0x21CC), e = rdf(hc + 0x21D0), ns = b && e > b ? (e - b) / 0xA0 : 0; int seat = -1;
+                for (u32 k = 1; k < ns && k < 8 && seat < 0; k++) if (!rdf(b + k * 0xA0 + 0x10)) seat = (int)k;
+                if (seat < 0) put("M16K: no free seat in the host's car\r\n");
+                else {
+                    u32 mc = rdf(me + 0x98);
+                    if (mc && okp(mc, 0x2300) && rdf(mc) == 0x00623618u) { ((void(THISCALL *)(u32, u32, u32, u32))0x0041D810u)(mc, 0, rdf(me + 0xAC), 0); if (mc == g_cc_car) g_cc_car = 0; }
+                    ((void(THISCALL *)(u32, u32, u32))0x0057E020u)(me, hc, (u32)seat);
+                    int ok = rdf(me + 0x98) == hc;
+                    put("M16K: into the host's car for the load, seat "); putn((u32)seat); put(ok ? " (ok)\r\n" : " (NOT in it)\r\n");
+                    if (ok) { g_carry_my = 1; g_my_mode = 1; if (mc && mc != hc && okp(mc, 0x2300)) cc_park(mc); }
+                }
+            } else if (me && rdf(me + 0x98) == hc && hc) { g_carry_my = 1; put("M16K: already in the host's car\r\n"); }
+            else put("M16K: the host's car is not known here, nothing done\r\n");
+        } else if (g_carry_peer == 2) g_carry_peer = 1;   /* host: the client rides with me */
+    }
     for (int k = 0; k < 40; k++) { g_carry_my_model[k] = g_my_model[k]; g_carry_peer_model[k] = pf ? g_peer_model[k] : 0; }
     g_carry_t = now ? now : 1;
     g_carry_garage = garage_on();   /* 0.378 */
@@ -7198,6 +7281,7 @@ static void carry_freeze(const char *why) {
        .cc as mode 3, savecocl\coopcar_last.txt). The game carried that car into the next scene and the client's camera
        stayed with it in an empty street while the client itself stood by the host. Garage exits keep the old carry. */
     {   int cl_drv = g_role == 1 ? g_carry_my : g_carry_peer, ho = g_role == 1 ? g_carry_peer : g_carry_my;
+        g_ej_model[0] = 0; g_ej_cname[0] = 0;   /* 0.439: the last checkpoint's car is forgotten unless this one ejects again */
         if (cl_drv == 2 && ho != 1 && !g_cm_garage_exit && !g_carry_garage) {
             const char *md = g_role == 1 ? g_carry_my_model : g_carry_peer_model, *cn = g_role == 1 ? g_my_cname : g_peer_cname;
             for (int k = 0; k < 40; k++) g_ej_model[k] = md[k]; g_ej_model[39] = 0;
@@ -7213,6 +7297,7 @@ static void carry_freeze(const char *why) {
                 if (h != (HANDLE)-1 && h) { u32 w = 0, l1 = 0, l2 = 0; while (l1 < 39 && g_ej_model[l1]) l1++; while (l2 < 31 && g_ej_cname[l2]) l2++;
                     WriteFile(h, g_ej_model, l1, &w, 0); WriteFile(h, "\r\n", 2, &w, 0); WriteFile(h, g_ej_cname, l2, &w, 0); WriteFile(h, "\r\n", 2, &w, 0); CloseHandle(h); }
                 g_carry_my = 0;
+                ej_arm(g_scene_t, "checkpoint");   /* 0.439 (user): the car is made again in the next scene */
             } else g_carry_peer = 0;
             g_keep_mode = 0; g_keep_model[0] = 0; g_keep_cname[0] = 0;
             put("EJECT: the client's car \""); putsafe(g_ej_cname, 31); put("\" model \""); putsafe(g_ej_model, 39); put("\" kept by name, not carried\r\n");
@@ -9498,7 +9583,21 @@ static void reseat_tick(u32 me, u32 now) {
     if (!g_scene_t || (int)(g_scene_t - g_reseat_t) < 0 || now - g_scene_t < 1500) return;   /* the new scene, settled */
     if (cs_playing() || g_dark) return;
     u32 car = rdf(me + 0x98);
-    if (!car || rdf(car) != 0x00623618u || rdf(car + 0x10) != 4 || rdf(me + 0xAC) != 0 || rdf(me + 0x40C) != 9) return;
+    if (!car || rdf(car) != 0x00623618u || rdf(car + 0x10) != 4 || rdf(me + 0x40C) != 9) return;
+    {   /* 0.448 (user): a passenger seat of the host's car after the load (mise16-krajina -> city: the host saw the client's
+           Tommy standing in the middle of its car; the load seated it without the sitting pose): seated again in the same
+           seat, as the wheel is below */
+        u32 st = rdf(me + 0xAC);
+        if (st != 0) {
+            if (!(g_peer_car == car && now - g_peer_car_t < 2000)) return;   /* wait for the host's car report (40 s at most) */
+            g_reseat_t = 0;
+            if (st >= 8) return;
+            ((void(THISCALL *)(u32, u32, u32, u32))0x0041D810u)(car, 0, st, 0);
+            ((void(THISCALL *)(u32, u32, u32))0x0057E020u)(me, car, st);
+            put("RESEAT: seated again in seat "); putn(st); put(" of the host's car \""); putsafe(frame_name(rdf(car + 0x68)), 24); put(rdf(me + 0x98) == car && rdf(me + 0xAC) == st ? "\" (ok)\r\n" : "\" (NOT in it)\r\n");
+            return;
+        }
+    }
     g_reseat_t = 0;
     if (g_peer_car == car && now - g_peer_car_t < 2000) { put("RESEAT: in the host's car, left alone\r\n"); return; }
     u32 b = rdf(car + 0x21CC), e = rdf(car + 0x21D0), n = b && e > b ? (e - b) / 0xA0 : 0;
@@ -9512,6 +9611,95 @@ static void reseat_tick(u32 me, u32 now) {
     put("RESEAT: put back at the wheel of \""); putsafe(frame_name(cf), 30); put("\": seat "); putn(rdf(me + 0xAC)); put(" state "); putn(rdf(me + 0x40C));
     put(rdf(me + 0x98) == car ? " (ok)\r\n" : " (NOT in it)\r\n");
 }
+/* 0.439 (user): the car the client was taken out of at a checkpoint (0.402) is made again: once the next scene has settled
+   (no cutscene, 2 s), the client on foot and alive: a copy of that model ("coop_car") next to the host's car (else the
+   nearest car within 40 m), the client at its wheel. Also after a Retry / restart of that mission and a menu load of its
+   save (.cc mode 3). Given up after 90 s, or when the client is in a car by then. */
+static u32 g_ej_pend_t, g_ej_pend_sc, g_ej_calm;
+static void car_place_at(u32 car, const float *tgt, const float *quat);
+static void ej_arm(u32 sc, const char *why) {
+    if (g_role != 1 || !g_ej_model[0]) return;
+    g_ej_pend_t = GetTickCount() | 1; g_ej_pend_sc = sc; g_ej_calm = 0;   /* 0.441: the calm timer too (0.440: left from the last load, gave up at once) */
+    put("EJCAR: \""); putsafe(g_ej_model, 39); put("\" will be made again ("); put(why); put(")\r\n");
+}
+static int ej_model_is(u32 f, const char *md) {
+    if (!md || !md[0]) return 0;
+    const char *fm = frame_model(f); return fm && !IsBadReadPtr(fm, 4) && lstrcmpiA(fm, md) == 0;
+}
+static void ej_tick(u32 me, u32 now) {
+    static u32 outt;
+#define calm g_ej_calm
+    if (!g_ej_pend_t || g_role != 1) return;
+    if (!g_ej_model[0]) { g_ej_pend_t = 0; return; }
+    if ((int)(now - g_ej_pend_t) > 90000) { g_ej_pend_t = 0; put("EJCAR: given up (90 s)\r\n"); return; }   /* 0.443: signed (armed later in the same tick: "negative", gave up at once) */
+    /* 0.440 (user: "a bit late"): 2 s + 1 s calm -> 750 ms + 250 ms */
+    if (!g_scene_t || g_scene_t == g_ej_pend_sc || g_dark || g_reload_t || g_restart_pending || cs_playing() || now - g_scene_t < 750) { calm = 0; return; }
+    if (!calm) { calm = now | 1; return; }
+    if (now - calm < 250) return;
+    if (*(float *)(me + 0x644) <= 0.0f) return;
+    if (cc_ride_mission() || posledni_on()) { g_ej_pend_t = 0; put("EJCAR: a mission where I ride with the host, no car of my own\r\n"); return; }
+    u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m) return;
+    u32 mc = rdf(me + 0x98);
+    if (mc) {
+        /* 0.440: a menu load of that save puts me into the host's car (0.439 log: "riding", nothing made): out of it, a seat
+           other than the wheel or the car the host is in; at the wheel of a car of my own: nothing to do */
+        int hosts = g_peer_car == mc && now - g_peer_car_t < 2000;
+        if (rdf(me + 0xAC) == 0 && !hosts) { g_ej_pend_t = 0; put("EJCAR: at the wheel of a car already, nothing made\r\n"); return; }
+        if (outt && now - outt < 1500) return;
+        if (outt) { g_ej_pend_t = 0; outt = 0; put("EJCAR: could not get out of the host's car, nothing made\r\n"); return; }
+        u32 cf = okp(mc, 0x2200) ? rdf(mc + 0x68) : 0;
+        if (okp(cf, 0x130)) ((void(THISCALL *)(u32, u32))0x0057E500u)(me, cf);
+        outt = now | 1; put("EJCAR: the load put me into the host's car: out of it first\r\n");
+        return;
+    }
+    if (outt && now - outt < 1200) return;   /* the get-out animation */
+    outt = 0;
+    float *mp = player_pos(); if (!mp) return;
+    /* 0.441 (user): no looking for the host's car any more: when the host (puppet) is within 20 m, my car goes 5 m right
+       behind the host (6.5 m when the host sits in a car), facing the host's way, and I take its wheel. Any shown car
+       only lends the scene parent for the build. Host not within 20 m in 10 s: next to the nearest car as before. */
+    int hfresh = g_rx && now - g_tb < 2000 && g_puppet && !IsBadReadPtr((void *)g_puppet, 0xA0);
+    float hdx = hfresh ? g_rpos[0] - mp[0] : 999.0f, hdz = hfresh ? g_rpos[2] - mp[2] : 999.0f;
+    int near = hdx * hdx + hdz * hdz < 20.0f * 20.0f;
+    if (!near && now - calm < 10000) return;
+    u32 src = 0;
+    {   static u32 acts[4096]; u32 n = npc_list_game(0, acts, 4096); float ba = 1e12f;
+        for (u32 i = 0; i < n; i++) {
+            u32 c = acts[i]; if (!okp(c, 0x2200) || rdf(c) != 0x00623618u || rdf(c + 0x10) != 4 || c == g_cc_car) continue;
+            u32 f = rdf(c + 0x68); if (!okp(f, 0x160) || rdf(f + 0x110) != 9 || !(rdf(f + 0xAC) & 1)) continue;
+            float *w = (float *)(f + 0x40), dx = w[0] - mp[0], dz = w[2] - mp[2], d = dx * dx + dz * dz;
+            if (!near && d > 40.0f * 40.0f) continue;
+            if (d < ba) { ba = d; src = c; }
+        }
+    }
+    if (!src) { if (now - calm > 12000) { g_ej_pend_t = 0; put("EJCAR: no car in the scene to build from, nothing made\r\n"); } return; }
+    g_ej_pend_t = 0;
+    float pos[3], quat[4];
+    if (near) {
+        /* 0.442 (user): the heading is mine (the way I come out of the load), not the host's */
+        u32 mf = rdf(me + 0x68); if (!okp(mf, 0xB0)) mf = g_puppet;
+        float *pz = (float *)(mf + 0x30), fx = pz[0], fz = pz[2], l = fx * fx + fz * fz, inv = 1.0f;
+        if (l > 0.0001f) { float r = 1.0f; for (int k = 0; k < 12; k++) r = r * (1.5f - 0.5f * l * r * r); inv = r; } else { fx = 0; fz = 1; }
+        float back = g_peer_incar ? 6.5f : 5.0f;
+        pos[0] = g_rpos[0] - fx * inv * back; pos[1] = g_rpos[1] + 0.5f; pos[2] = g_rpos[2] - fz * inv * back;
+        for (int k = 0; k < 4; k++) quat[k] = ((float *)(mf + 0x9C))[k];
+    } else {
+        u32 sf = rdf(src + 0x68); float *w = (float *)(sf + 0x40), *z = (float *)(sf + 0x30);
+        float l = z[0] * z[0] + z[1] * z[1] + z[2] * z[2], inv = 1.0f;
+        if (l > 0.0001f) { float r = 1.0f; for (int k = 0; k < 12; k++) r = r * (1.5f - 0.5f * l * r * r); inv = r; }
+        for (int k = 0; k < 3; k++) pos[k] = w[k] - z[k] * inv * 6.0f;
+        pos[1] = w[1] + 0.5f;
+        for (int k = 0; k < 4; k++) quat[k] = ((float *)(sf + 0x9C))[k];
+    }
+    if (g_cc_car && okp(g_cc_car, 0x2200) && rdf(g_cc_car) == 0x00623618u) { cc_park(g_cc_car); g_cc_car = 0; }
+    u32 car = cc_build(src, pos, quat, g_ej_model);
+    if (!car) { put("EJCAR: build failed\r\n"); return; }
+    if (near) car_place_at(car, pos, quat);
+    g_cc_car = car;
+    ((void(THISCALL *)(u32, u32, u32))0x0057E020u)(me, car, 0);
+    put("EJCAR: \""); putsafe(g_ej_model, 39); put("\" made, parent from \""); putsafe(frame_name(rdf(src + 0x68)), 24); put(near ? "\" (5 m behind the host)" : "\" (no host within 20 m)"); put(rdf(me + 0x98) == car ? ", I am at its wheel (ok)\r\n" : ", NOT in it\r\n");
+#undef calm
+}
 /* 0.202: a Retry after the garage -> city load reloads the city's autosave, which has only the host's car: both players
    were put into it. When the client had left the garage at the wheel of its own car, its car is made again next to the
    host's, as at a mission start (cc_tick: "the script seated me" request on the car I sit in, with the client's model). */
@@ -9524,7 +9712,8 @@ static void retry_cc_tick(u32 me, u32 now) {
             for (int k = 0; k < 39; k++) g_ej_model[k] = (char)cc[8 + k]; g_ej_model[39] = 0;
             for (int k = 0; k < 31; k++) g_ej_cname[k] = (char)cc[48 + k]; g_ej_cname[31] = 0;
             put("CLCAR: this save keeps the car I was taken out of: \""); putsafe(g_ej_model, 39); put("\"\r\n");
-        }
+            ej_arm(0xFFFFFFFFu, "menu load");   /* 0.439 */
+        } else { g_ej_model[0] = 0; g_ej_cname[0] = 0; }   /* 0.439: a save without one */
         if (n == 80 && *(u32 *)cc == 0x314B4343u && *(u32 *)(cc + 4) == 2 && cc[8]) {
             g_keep_mode = 2;
             for (int k = 0; k < 39; k++) g_keep_model[k] = (char)cc[8 + k]; g_keep_model[39] = 0;
@@ -9837,6 +10026,152 @@ static void posledni_seat_tick(u32 me, u32 now) {
     ((void(THISCALL *)(u32, u32, u32))0x0057E020u)(me, car, (u32)seat);
     put("POSLEDNI: into the host's car, seat "); putn((u32)seat); put(rdf(me + 0x98) == car ? " (ok)\r\n" : " (not yet)\r\n");
     if (rdf(me + 0x98) == car || ++tries >= 5) { done_sc = g_scene_t; tries = 0; }
+}
+/* 0.446 (user, measurement): the host saw police cars go into its car instead of hitting it. Every 200 ms, each car
+   (game car list) within 8 m of the car I sit in: name, model, police or not, centre distance, its speed from the last
+   sample, shown flag, in the mission's actor list. Once per car (first time near): 0x200 bytes from car+0x70 (its
+   simulation object) and the dword at +0x10..+0x6C, to compare a police car with a traffic car. */
+static void carnear_tick(u32 now) {
+    static u32 last, nlines, ndumps, dumped[48], nd, sc; static u32 pc[32]; static float pp[32][3]; static u32 pt[32], np;
+    if (now - last < 200 || nlines > 1500) return; last = now;
+    if (g_dark || g_reload_t || !g_scene_t) return;
+    u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0, my = me ? rdf(me + 0x98) : 0;
+    if (sc != g_scene_t) { sc = g_scene_t; nd = 0; np = 0; }
+    if (!my || !okp(my, 0x2300) || rdf(my) != 0x00623618u) return;
+    u32 mf = rdf(my + 0x68); if (!okp(mf, 0x130)) return;
+    float *mw = (float *)(mf + 0x40);
+    u32 cb = rdf(0x0063D2BCu), ce = rdf(0x0063D2C0u);
+    if (!cb || ce < cb || (ce - cb) / 4 > 4096) return;
+    for (u32 a = cb; a < ce; a += 4) {
+        u32 c = rdf(a); if (c == my || !okp(c, 0x2300) || rdf(c) != 0x00623618u) continue;
+        u32 f = rdf(c + 0x68); if (!okp(f, 0x160) || !(rdf(f + 0xAC) & 1)) continue;
+        float *w = (float *)(f + 0x40), dx = w[0] - mw[0], dy = w[1] - mw[1], dz = w[2] - mw[2], d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > 64.0f) continue;
+        const char *nm = frame_name(f), *md = frame_model(f);
+        int pol = name_rbc(nm) || is_polcar_model(md);
+        float sp = -1.0f; int k = 0; for (; k < (int)np && pc[k] != c; k++) ;
+        if (k < (int)np && now - pt[k] < 1000) { float ex = w[0] - pp[k][0], ez = w[2] - pp[k][2]; sp = x87_sqrt(ex * ex + ez * ez) * 1000.0f / (float)(now - pt[k] ? now - pt[k] : 1); }
+        if (k == (int)np && np < 32) np++;
+        if (k < 32) { pc[k] = c; pt[k] = now; pp[k][0] = w[0]; pp[k][1] = w[1]; pp[k][2] = w[2]; }
+        float mv = -1.0f; {   /* my own speed, same way, kept in slot 31 */ }
+        put("CARNEAR "); put(g_role == 1 ? "client" : "host"); put(": \""); putsafe(nm, 20); put("\" "); putsafe(md, 20); put(pol ? " POLICE" : " other");
+        put(" d "); putf(x87_sqrt(d2)); put(" dy "); putf(dy); put(" speed "); putf(sp); put(" m/s, in mission "); putn(cc_in_mission(m, c));
+        put(", seat0 "); { u32 b = rdf(c + 0x21CC); u32 h = b ? rdf(b + 0x10) : 0; if (h && okp(h, 0x70)) { put("\""); putsafe(frame_name(rdf(h + 0x68)), 16); put("\""); } else put("-"); }
+        put(d2 < 2.5f * 2.5f ? "  OVERLAP\r\n" : "\r\n"); nlines++; (void)mv;
+        int was = 0; for (u32 q = 0; q < nd; q++) if (dumped[q] == c) was = 1;
+        if (!was && ndumps < 40 && nd < 48) {
+            dumped[nd++] = c; ndumps++;
+            put("CARDUMP \""); putsafe(nm, 20); put("\" "); putsafe(md, 20); put(pol ? " POLICE" : " other"); put(" car "); putx(c); put("\r\n  hdr:");
+            for (u32 o = 0x10; o < 0x70; o += 4) { put(" "); putx(rdf(c + o)); }
+            for (u32 o = 0; o < 0x200; o += 0x40) { put("\r\n  +"); putx(0x70 + o); put(":"); for (u32 q = 0; q < 0x40; q += 4) { put(" "); putx(rdf(c + 0x70 + o + q)); } }
+            put("\r\n");
+        }
+    }
+    (void)ndumps;
+}
+static void m16_bridge_hold(u32 now) {
+    if (!g_bridge_t || g_role != 1) return;
+    u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0;
+    if (!me || now - g_bridge_t > 120000) { g_bridge_t = 0; put("BRIDGE: hold over (time)\r\n"); return; }
+    if (cs_playing() || g_dark) g_bridge_end = 0; else if (!g_bridge_end) g_bridge_end = now | 1;
+    if (g_bridge_end && now - g_bridge_end > 3000) { g_bridge_t = 0; put("BRIDGE: the cutscene is over, hold off\r\n"); return; }
+    float e = *(float *)(me + 0x644);
+    if (e < g_bridge_e && e > -1000.0f) {
+        static u32 nl; if (nl++ < 20) { put("BRIDGE: my energy "); putf(e); put(" -> back to "); putf(g_bridge_e); put(rdf(me + 0x40C) ? "" : ""); put(" state "); putn(rdf(me + 0x40C)); put("\r\n"); }
+        *(float *)(me + 0x644) = g_bridge_e;
+    }
+}
+/* 0.450 (user): mise16-letiste, Morello's plane: both games show its damage bar (AIRPLANESHOWDAMAGE), each counted its
+   own hits. Airplane actors are type 22 (0x16): engine healths at +0x1C8 / +0x1CC (AIRPLANE_ISDESTROYED: both <= 0),
+   the bar shown flag +0x16A, 0x40DDD0(plane, show) recomputes the bar. Host: every 200 ms each plane (name hash, both
+   healths); client: the plane of that name gets the host's values, its bar redrawn when shown. */
+/* 0.451 (user): both ways, and 4x the health. Each side sends its engines as fractions of the max (+0xA8), each takes the
+   lower of its own and the peer's (damage only goes down), so both players' hits count and the bars match. Every plane,
+   once per scene on each side: max and both engines x4 (its fraction unchanged, so the two sides need not do it at the
+   same moment). */
+typedef struct { u32 magic, epoch, hash; float f1, f2; u32 shown; } pkt_apd;
+#define APD_MULT 2.0f
+static u32 apd_find(u32 hash, u32 *planes, u32 *np) {
+    static u32 acts[4096]; u32 n = npc_list_game(0, acts, 4096), k = 0, hit = 0;
+    for (u32 i = 0; i < n; i++) {
+        u32 a = acts[i]; if (!okp(a, 0x1D0) || rdf(a + 0x10) != 22) continue;
+        if (IsBadReadPtr((void *)a, 0x1D0)) continue;
+        u32 f = rdf(a + 0x68); if (!okp(f, 0x130) || IsBadReadPtr((void *)f, 0x130)) continue;
+        if (planes && k < 8) planes[k++] = a;
+        if (hash && str_hash(frame_name(f)) == hash) hit = a;
+    }
+    if (np) *np = k;
+    return hit;
+}
+static void apd_scale(u32 a) {
+    static u32 done[16], dsc[16]; int fr = -1;
+    for (int i = 0; i < 16; i++) { if (done[i] == a && dsc[i] == g_scene_t) return; if (fr < 0 && (!done[i] || dsc[i] != g_scene_t)) fr = i; }
+    if (fr < 0) fr = 0;
+    float *mx = (float *)(a + 0xA8), *h = (float *)(a + 0x1C8);
+    if (!(*mx > 0.0f) || !*(u8 *)(a + 0x16A)) return;   /* only a plane whose damage bar is on (the one to shoot down) */
+    done[fr] = a; dsc[fr] = g_scene_t;
+    put("APD: plane \""); putsafe(frame_name(rdf(a + 0x68)), 20); put("\" max "); putf(*mx); put(" engines "); putf(h[0]); put(" "); putf(h[1]); put(" -> x2\r\n");
+    *mx *= APD_MULT; h[0] *= APD_MULT; h[1] *= APD_MULT;
+    if (*(u8 *)(a + 0x16A)) ((void(THISCALL *)(u32, u32))0x0040DDD0u)(a, 1);
+}
+static void apd_send(u32 now) {
+    /* 0.453: host crash going to the main menu (0x725c477a: a plane kept from the last scan, its frame already freed):
+       the game's actor list is read again on every send (no kept pointers), only while a mission and its player exist */
+    static u32 last; u32 planes[8], np = 0;
+    if (g_role < 0 || g_sock == 0xFFFFFFFFu || now - last < 200 || g_dark || g_reload_t || !g_scene_t) return;
+    last = now;
+    { u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m || !rdf(m + 0xE4)) return; }
+    apd_find(0, planes, &np);
+    for (u32 i = 0; i < np; i++) {
+        u32 a = planes[i];
+        apd_scale(a);
+        float mx = *(float *)(a + 0xA8); if (!(mx > 0.0f)) continue;
+        pkt_apd pk; pk.magic = APD_MAGIC; pk.epoch = g_role == 0 ? g_epoch : g_host_epoch; pk.hash = str_hash(frame_name(rdf(a + 0x68)));
+        pk.f1 = *(float *)(a + 0x1C8) / mx; pk.f2 = *(float *)(a + 0x1CC) / mx; pk.shown = *(u8 *)(a + 0x16A);
+        sendto(g_sock, (const char *)&pk, sizeof(pk), 0, &g_peer, sizeof(g_peer));
+    }
+}
+static void apd_recv(void *buf, int len) {
+    pkt_apd *pk = (pkt_apd *)buf;
+    if (g_role < 0 || len != (int)sizeof(pkt_apd) || pk->epoch != (g_role == 0 ? g_epoch : g_host_epoch) || g_dark || g_reload_t || !g_scene_t) return;
+    { u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m || !rdf(m + 0xE4)) return; }
+    u32 a = apd_find(pk->hash, 0, 0);   /* 0.453: no kept pointer */
+    if (!a) return;
+    apd_scale(a);
+    float mx = *(float *)(a + 0xA8); if (!(mx > 0.0f)) return;
+    float *h = (float *)(a + 0x1C8), n1 = pk->f1 * mx, n2 = pk->f2 * mx; int ch = 0;
+    if (n1 < h[0] - 0.01f) { h[0] = n1; ch = 1; }
+    if (n2 < h[1] - 0.01f) { h[1] = n2; ch = 1; }
+    if (!ch) return;
+    if (*(u8 *)(a + 0x16A)) ((void(THISCALL *)(u32, u32))0x0040DDD0u)(a, 1);
+    static u32 nl; if (nl++ < 60) { put("APD: plane \""); putsafe(frame_name(rdf(a + 0x68)), 20); put("\" engines now "); putf(h[0]); put(" "); putf(h[1]); put(" of "); putf(mx); put(" (the other player's hits)\r\n"); }
+}
+/* 0.445 (user): mise16-krajina, every start of the scene (the load from the city, a Retry / F3 of its autosave): the
+   chase is on, the cars move. The client, not in a car (it fell through the world on foot), goes straight into a free
+   seat of the host's car (not the wheel), from the first moment, every 300 ms for 20 s. */
+static void krajina_seat_tick(u32 me, u32 now) {
+    static u32 done_sc, lm, lchk, step_t; static int on;
+    if (!g_scene_t || done_sc == g_scene_t || g_dark || g_reload_t || g_restart_pending) return;
+    if (now - g_scene_t > 20000) { done_sc = g_scene_t; return; }
+    u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m) return;
+    if (m != lm || now - lchk > 5000) {
+        lm = m; lchk = now; on = 0;
+        static u32 acts[2048]; u32 n = npc_list_game(0, acts, 2048);
+        for (u32 i = 0; i < n && !on; i++) { u32 fr = rdf(acts[i] + 0x68); if (rdf(acts[i] + 0x10) == 5 && okp(fr, 0x104)) { const char *nm = frame_name(fr); if (nm && !IsBadReadPtr(nm, 26) && lstrcmpiA(nm, "rozhodnuti cesty morella") == 0) on = 1; } }
+    }
+    if (!on) { done_sc = g_scene_t; return; }
+    if (*(float *)(me + 0x644) <= 0.0f) return;
+    if (rdf(me + 0x98)) { done_sc = g_scene_t; return; }
+    if (now - step_t < 300) return;
+    step_t = now;
+    u32 car = g_peer_car;
+    if (!car || now - g_peer_car_t > 1500 || !okp(car, 0x2300) || rdf(car) != 0x00623618u) return;
+    u32 b = rdf(car + 0x21CC), e = rdf(car + 0x21D0), ns = b && e > b ? (e - b) / 0xA0 : 0; int seat = -1;
+    for (u32 k = 1; k < ns && k < 8 && seat < 0; k++) if (!rdf(b + k * 0xA0 + 0x10)) seat = (int)k;
+    if (seat < 0) { done_sc = g_scene_t; put("M16K: no free seat in the host's car\r\n"); return; }
+    ((void(THISCALL *)(u32, u32, u32))0x0057E020u)(me, car, (u32)seat);
+    put("M16K: scene start: into the host's car, seat "); putn((u32)seat); put(rdf(me + 0x98) == car ? " (ok)\r\n" : " (not yet)\r\n");
+    if (rdf(me + 0x98) == car) done_sc = g_scene_t;
 }
 /* 0.418 (user): mise15-mesto, the chase of Sergio: the host's script puts it at the wheel of "hudcou2" far away; the
    client's own scripts never do it (it stayed at the bar). Client: the host at the wheel of "hudcou2", me not in a
@@ -10815,7 +11150,7 @@ static void trm_tick(u32 now) {
 }
 static void trm_recv(void *buf, int len) {
     pkt_cars *c = (pkt_cars *)buf;
-    static u32 last_seq, hsh[24], sig[24];
+    static u32 last_seq, hsh[24], sig[24], ldt[24];
     if (g_role != 1 || len < 20 || c->len > sizeof(c->d) || len != (int)(20 + c->len)) return;
     if (c->seq <= last_seq && last_seq - c->seq < 100000) return;
     last_seq = c->seq;
@@ -10824,7 +11159,9 @@ static void trm_recv(void *buf, int len) {
     u32 h = 2166136261u; for (u32 k = 0; k < c->len; k++) h = (h ^ c->d[k]) * 16777619u;
     int slot = -1; for (int k = 0; k < 24; k++) if (hsh[k] == c->hash) { slot = k; break; }
     if (slot < 0) for (int k = 0; k < 24; k++) if (!hsh[k]) { slot = k; hsh[k] = c->hash; sig[k] = 0; break; }
-    if (slot >= 0 && sig[slot] == h) return;   /* the same state again: nothing to load */
+    /* 0.457 (user: trams out of sync at one point): a tram standing on the host sends the same state: the client did not
+       load it again, its own tram drove on (other traffic in front there). The same state is loaded again once a second. */
+    if (slot >= 0 && sig[slot] == h && GetTickCount() - ldt[slot] < 1000) return;
     static u32 acts[2048]; u32 n = npc_list_game(0, acts, 2048);
     for (u32 i = 0; i < n; i++) {
         u32 a = acts[i];
@@ -10832,7 +11169,7 @@ static void trm_recv(void *buf, int len) {
         if (str_hash(frame_name(rdf(a + 0x68))) != c->hash) continue;
         u8 *p = c->d;
         u8 ok = ((u8(THISCALL *)(u32, u8 **))vfn(a, 0x60))(a, &p);
-        if (slot >= 0) sig[slot] = h;
+        if (slot >= 0) { sig[slot] = h; ldt[slot] = GetTickCount(); }
         { static u32 nl; if (nl++ < 3) { put("TRM: tram \""); putsafe(frame_name(rdf(a + 0x68)), 24); put(ok ? "\" follows the host's\r\n" : "\" load FAILED\r\n"); } }
         return;
     }
@@ -11747,6 +12084,14 @@ static void client_role_patches(void) {
         p[0] = 0xC2; p[1] = 0x10; p[2] = 0x00; VirtualProtect(p, 3, old, &old); FlushInstructionCache(GetCurrentProcess(), p, 3);
         put("police: client chase cars off (0x4B8940 -> ret 0x10)\r\n");
     } else put("police: 0x4B8940 unexpected bytes\r\n");
+    /* 0.457 (user): the client wanted and armed: a foot cop seeing it made new cops at its spot, again and again (0.456
+       log: 35 "p_traff_elem" humans built by 0x450281, one every ~330 ms). 0x44FDE0 (called only from the police
+       manager, 0x49FAE7) builds those foot cops from the traffic elements; ret 0x10 on the client, as the chase cars. */
+    u8 *q = (u8 *)0x0044FDE0u;
+    if (q[0] == 0x6A && q[1] == 0xFF && q[2] == 0x68 && VirtualProtect(q, 3, 0x40, &old)) {
+        q[0] = 0xC2; q[1] = 0x10; q[2] = 0x00; VirtualProtect(q, 3, old, &old); FlushInstructionCache(GetCurrentProcess(), q, 3);
+        put("police: client foot cop spawner off (0x44FDE0 -> ret 0x10)\r\n");
+    } else put("police: 0x44FDE0 unexpected bytes\r\n");
 }
 /* 0.217: co-op saves in their own folder. The game builds every save path from three .rdata strings: 0x6395F4
    "savegame\\mafia%03d.sav" (profiles: list 0x605260, load 0x6057F0, write 0x6059F0), 0x63960C "savegame"
@@ -11796,7 +12141,7 @@ static int role_commit(int role, const char *why) {
     if (g_role_fixed < 0) {
         g_role_fixed = role;
         if (role == 0) { install_player_hooks(); install_ar_hooks(); install_tx_hooks(); }
-        else client_role_patches();
+        else { client_role_patches(); install_player_hooks(); }   /* 0.447: the client too (BRIDGE); proxy branches stay host-only */
     }
     flush();
     return 1;
@@ -12170,7 +12515,7 @@ static void cls_on_save(const u32 *instr) {
 }
 /* 0.427 (user): inventory measurement. A Tommy's inventory: actor+0x4A0, 7 slots of 16 bytes (u16 weapon id, then
    u32 words: [1] [2] ammo-like counts; slot 0 = the weapon in hand). Logged as "INV <why>: energy | id:w1/w2 ...". */
-static int reg_has(u32 sc) { for (u32 i = 0; i < g_reg_n; i++) if (g_reg_ptr[i] == sc) return 1; return 0; }
+static int reg_has(u32 sc) { for (u32 i = 0; i < REG; i++) if (g_reg_ptr[i] == sc) return 1; return 0; }   /* 0.457: all slots (it is a hash table; 0.433 looked at the first g_reg_n only: the held POP was always dropped) */
 static void inv_log_slots(const char *why, const u8 *sl, float energy) {
     put("INV "); put(why); put(": energy "); putf(energy); put(" |");
     u32 n = 0;
@@ -12189,7 +12534,7 @@ static void inv_log_me(const char *why) {
 /* every scene: my inventory 4 s and 12 s after its start (outside the dark) */
 static void inv_scene_tick(u32 now) {
     static u32 sc, step;
-    if (g_ipop_defer_t && now - g_ipop_defer_t > 4000) {
+    if (g_ipop_defer_t && (int)(now - g_ipop_defer_t) > 4000) {   /* 0.457: signed (held later in the same tick: dropped at once) */
         u32 s0 = g_ipop_defer_sc, ip = g_ipop_defer_ip; g_ipop_defer_t = 0;
         if (g_scene_t == g_ipop_defer_scene && !g_dark && !g_reload_t && reg_has((u32)s0) && okp(s0, 0x30)) {
             inv_log_me("client, before the host's held INVENTORY_POP");
@@ -12198,7 +12543,7 @@ static void inv_scene_tick(u32 now) {
             *(u32 *)(s0 + 0x1C) = s_ip; *(u32 *)(s0 + 0x20) = s_prev; *(u32 *)(s0 + 0x24) = s_timer;
             g_ipop_own_t = now | 1; g_inv_after_t = now | 1;
             put("INVSYNC: the host's INVENTORY_POP run after 4 s (my own did not come)\r\n");
-        } else put("INVSYNC: the host's held INVENTORY_POP dropped (scene changed / script gone)\r\n");
+        } else { put("INVSYNC: the host's held INVENTORY_POP dropped ("); put(g_scene_t != g_ipop_defer_scene ? "scene changed" : g_dark ? "dark" : g_reload_t ? "reloading" : "script gone"); put(")\r\n"); }
     }
     if (g_inv_after_t && now - g_inv_after_t > 1000) { g_inv_after_t = 0; inv_log_me("client, 1 s after the host's inventory op"); }
     if (!g_scene_t) return;
@@ -12866,7 +13211,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    put("coop_probe 0.438 pid="); putn(GetCurrentProcessId());
+    put("coop_probe 0.457 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);

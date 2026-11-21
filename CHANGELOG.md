@@ -6,6 +6,15 @@ Dates come from NOTES.md where it gives them, otherwise from the file dates of t
 
 ---
 
+## 0.439 – 0.457: checkpoint car, mise16 (Morello chase, both endings), mise17 Lucas (2026-11-20 – 2026-11-21)
+- **0.439 – 0.443** **Checkpoint car rebuilt:** after the 0.402 eject at a mission change the client's own car (model kept in the .cc, mode 3) is built again in the next scene, after a Retry / F3 and after a menu load: 5 m behind the host (6.5 m if the host drives), with the client's own heading; signed timer compare (gave up at once before).
+- **0.444 / 0.449 / 0.455** mise16-krajina Morello escape route forced for testing (M16_ROUTE 1 bridge, 2 airport); back to the game's own roll (0) after both endings were tested.
+- **0.445** mise16-mesto -> krajina: the client is seated in the host's car before the change (it fell through the world on foot); krajina_seat_tick after loads / Retry.
+- **0.446 – 0.448** CARNEAR measurement; bridge cutscene death (car crash damage on the client during record16c) refused until 3 s after the cutscene; passenger re-seat after a mission change load (standing in the car).
+- **0.450 – 0.454** **Airplane damage sync** (mise16-letiste, APD1 both ways, min of both per engine); plane health x2 (APD_MULT 2, x4 and x1.5 tried); host crash going to the main menu (kept plane pointer) fixed.
+- **0.456** mise17-mesto Lucas dialogue: client camera released ("human_looktoactor 1" form + 0x57A560 at DIALOG_END).
+- **0.457** Client police no longer spawns foot cops every 330 ms while wanted; standing trams re-sent once a second; Lucas inventory push / clear / pop replayed (deferred POP timer signed).
+
 ## 0.406 – 0.438: missions 13 – 15, inventory / save sync, police sync (2026-11-20)
 - **Owner's result:** the story plays together from the start up to "Crème de la Crème"; only a few small issues are left in the earlier missions. Save system fully reworked today: the client's weapons and health are saved and stay in sync.
 - **0.406 – 0.410** CLSAVE restart bug (Thompson lost across mise13-mesto2 -> zradce) and take-over across a mission change fixed; cop cars sent every 50 ms (was 200 ms, 5 fps look); mise14-mesto sailor disguise (HUMAN_CHANGEMODEL sent) and guard search camera; mise14-parnik fade hold.
