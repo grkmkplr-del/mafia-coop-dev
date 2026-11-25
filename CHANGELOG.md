@@ -6,6 +6,31 @@ Dates come from NOTES.md where it gives them, otherwise from the file dates of t
 
 ---
 
+## 0.490 – 0.513: missions 19 – 20, gun shop, drawbridges, galery, energy carry (2026-11-23 – 2026-11-25)
+- **Owner's result:** every mission tested and playable together; small loading bugs left in 3 – 5 missions. Internet (other PCs, open port) not tested yet: all tests on one PC. Pedestrians, enemies and trams fully synced; foot police only partly.
+- **0.490 – 0.491** Client crash 0x573154 after F9 (dead guard with car 0); trams: all 31 in mise19-mesto sent in turns (was the first 24 only).
+- **0.492 – 0.493** Gun shop (GUNSHOP_MENU op 98 + push / clear / pop) handled; client's own autosave (0x81 / 0x82) only near the host and on foot (ASAVE); Lucas dialogue push / clear no longer empties the client after a Retry.
+- **0.494 – 0.495** DLGTP off after a scene change straight out of a dialogue; client camera / controls stuck after F3 in mise20-mesto.
+- **0.496** Garage-full menu auto pick (stack vectors); AITUNE energy x1.4 in the last mission's scenes (mise20_on).
+- **0.497** Drawbridges (actor type 20, "sklapx01" / "LLsklap01") synced from the host.
+- **0.498** AITUNE energy no longer compounded on every Retry / F3 (autosave holds the raised values).
+- **0.499 – 0.507** mise20-galery: enemies "coming back" after a skip (CSLATE and cached hits tried, reverted); first cutscene not skippable for 8 s on both; ammo top-up at the start (revolver spare 36); skip vote held during the own window; temporary god mode tried and removed.
+- **0.508 – 0.509** Client: no AIC load in the first 2 s of a scene / after a restart (LS3DF render crash 0x1002A5DE entering mise04-krajina).
+- **0.510 – 0.511** SEATPLAN decision 1.75 s; PCD dropped while the host is in that car and in the first 5 s; PCDOUT target = the car place before the load (mise16 fall into the void).
+- **0.512** The mission-change save took the client's kept snapshot (energy 150) instead of its real Tommy: kept snapshot dropped when the host's CMN arrives.
+- **0.513** Motel intro (mise04-motorest first cutscene) not skippable for 10 s (per-scene lock length).
+
+## 0.458 – 0.489: prison, AI tuning, enemy energy, truck crates (2026-11-21 – 2026-11-23)
+- **0.458** mise17-vezeni sewer drop: both kept alive 15 s (GOD); the sewer exit's CHANGE_MISSION not held. (Built in the GitHub-mirror session; .def files completed.)
+- **0.459** Client empty after the sewer -> mise17-mesto (held POP vs own push / clear).
+- **0.460 – 0.461** **Enemies hear the client's shots:** SHT1 from the client, host adds a noise entry (0x55FA50, type 2) with the host's Tommy as maker.
+- **0.462 – 0.467** **AITUNE** (host, every scene but mise11-vila): reactions / sight / hearing / shooting = 1.0 for type-27 enemies (beh 0x10 / 0x8); strength tests (no effect) removed.
+- **0.468 – 0.475** **Enemy energy** raised (tests x1.5, x4, x2.75, x2.5 -> **x2.0**), props +0x604..+0x614 and live +0x644..+0x654, once per actor per scene, guarded at 250. Client energy carried across mission changes and F3 (ENCARRY: HUMAN_SETPROPERTY override 300 ms later).
+- **0.476 – 0.477** Prison gate after Politik; Lucas' car side jobs count the client driving.
+- **0.478 – 0.479** GARAGE_SHOW / garage-full menu handled; mise18-saliery hearse hidden on the client.
+- **0.480 – 0.487** **Truck crates** (mise18-mesto "fuckingbox", mise18-pristav "bedna*"): BOX1 take / release both ways, BXS1 state every 2 s; host crashes 0x5C3B48 / 0x589930 / 0x5C38C6 fixed; client stuck dark entering the harbour fixed.
+- **0.488 – 0.489** AITUNE off in mise18-pristav; harbour -> city change with the client riding in the host's truck.
+
 ## 0.439 – 0.457: checkpoint car, mise16 (Morello chase, both endings), mise17 Lucas (2026-11-20 – 2026-11-21)
 - **0.439 – 0.443** **Checkpoint car rebuilt:** after the 0.402 eject at a mission change the client's own car (model kept in the .cc, mode 3) is built again in the next scene, after a Retry / F3 and after a menu load: 5 m behind the host (6.5 m if the host drives), with the client's own heading; signed timer compare (gave up at once before).
 - **0.444 / 0.449 / 0.455** mise16-krajina Morello escape route forced for testing (M16_ROUTE 1 bridge, 2 airport); back to the game's own roll (0) after both endings were tested.
