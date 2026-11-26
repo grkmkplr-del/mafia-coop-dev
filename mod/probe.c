@@ -11315,6 +11315,7 @@ static void m16_bridge_hold(u32 now) {
    same moment). */
 typedef struct { u32 magic, epoch, hash; float f1, f2; u32 shown; } pkt_apd;
 #define APD_MULT 2.0f
+#define APD_MAX 500.0f   /* 0.544: 375; 0.545 (user): 500 */
 static u32 apd_find(u32 hash, u32 *planes, u32 *np) {
     static u32 acts[4096]; u32 n = npc_list_game(0, acts, 4096), k = 0, hit = 0;
     for (u32 i = 0; i < n; i++) {
@@ -11334,8 +11335,13 @@ static void apd_scale(u32 a) {
     float *mx = (float *)(a + 0xA8), *h = (float *)(a + 0x1C8);
     if (!(*mx > 0.0f) || !*(u8 *)(a + 0x16A)) return;   /* only a plane whose damage bar is on (the one to shoot down) */
     done[fr] = a; dsc[fr] = g_scene_t;
-    put("APD: plane \""); putsafe(frame_name(rdf(a + 0x68)), 20); put("\" max "); putf(*mx); put(" engines "); putf(h[0]); put(" "); putf(h[1]); put(" -> x2\r\n");
-    *mx *= APD_MULT; h[0] *= APD_MULT; h[1] *= APD_MULT;
+    /* 0.544 (user): x2 compounded on every F3 (an autosave after the raise held 500: 250 -> 500 -> 1000 -> 2000).
+       Now a fixed max, 375 (the game's 250 x 1.5): the engines keep their fraction, the same on every load. */
+    float k = APD_MAX / *mx;
+    put("APD: plane \""); putsafe(frame_name(rdf(a + 0x68)), 20); put("\" max "); putf(*mx); put(" engines "); putf(h[0]); put(" "); putf(h[1]);
+    if (*mx > APD_MAX - 0.5f && *mx < APD_MAX + 0.5f) { put(" -> already 500, left\r\n"); return; }
+    put(" -> max 500\r\n");
+    *mx = APD_MAX; h[0] *= k; h[1] *= k;
     if (*(u8 *)(a + 0x16A)) ((void(THISCALL *)(u32, u32))0x0040DDD0u)(a, 1);
 }
 static void apd_send(u32 now) {
@@ -11495,11 +11501,19 @@ static void aitune_tick(u32 now) {
         if (nd < 512) done[nd++] = a; else continue;
         float *pr = (float *)(a + 0x600);
         if (!(pr[6] >= 0.0f && pr[6] <= 2.0f && pr[11] >= 0.0f && pr[11] <= 2.0f && pr[12] >= 0.0f && pr[12] <= 2.0f)) continue;   /* not the layout we know */
-        if (nlog < 60) { nlog++; u32 f = rdf(a + 0x68); put("AITUNE: \""); putsafe(okp(f, 0x130) ? frame_name(f) : "?", 16); put("\" beh "); putx(beh); put(" reactions "); putf(pr[6]); put(" sight "); putf(pr[11]); put(" hearing "); putf(pr[12]); put(" shooting "); putf(pr[10]); put(" strength "); putf(pr[0]); put(" -> reactions / sight / hearing / shooting 1.0\r\n"); }
+        if (nlog < 60) { nlog++; u32 f = rdf(a + 0x68); put("AITUNE: \""); putsafe(okp(f, 0x130) ? frame_name(f) : "?", 16); put("\" beh "); putx(beh); put(" reactions "); putf(pr[6]); put(" sight "); putf(pr[11]); put(" hearing "); putf(pr[12]); put(" shooting "); putf(pr[10]); put(" strength "); putf(pr[0]); put(" -> reactions / sight / hearing 1.0\r\n"); }
         pr[6] = 1.0f; pr[11] = 1.0f; pr[12] = 1.0f;
         /* 0.467 (user): strength back to the game's (1.0 / 5.0 / 50 in mise07b-chuligani changed no melee damage); shooting
            +0x628 = 1.0 for all of them now */
-        if (pr[10] >= 0.0f && pr[10] <= 2.0f) pr[10] = 1.0f;
+        /* 0.542 (user): the aim code (0x5849A9 / 0x585415) reads the LIVE shooting (+0x668), not the property (+0x628) that
+           0.467 set to 1.0 (copied to live at init only: no effect). Like the hard mode's HUMAN_SETPROPERTY (live = value
+           x 0.01 x property, 0x47075C), one fixed rate for every enemy: live = its own property x 1.10 (the hard mode's
+           most common value, 110). From the property each time: the same after a load / F3 (no compounding). */
+        if (pr[10] > 0.0f && pr[10] <= 2.0f) {
+            float *lv = (float *)(a + 0x640), was_l = lv[10];
+            lv[10] = pr[10] * 1.20f;   /* 0.543 (user): 1.10 -> 1.20 */
+            if (nlog < 60) { put("AITUNE: \""); putsafe(frame_name(rdf(a + 0x68)), 16); put("\" live shooting "); putf(was_l); put(" -> "); putf(lv[10]); put(" (own "); putf(pr[10]); put(" x1.20)\r\n"); }
+        }
         /* 0.468 (user, test): mise08-kostel: energy x1.5: the property (+0x604, limbs +0x608..+0x614) and the live values
            (+0x644, limbs +0x648..+0x654); then watched (ENERGY lines) to see whether hits take it from the new value */
         {   /* 0.469 (user): every scene but the villa, enemies and passive ones: energy x2.5 (0.471; 0.470 x2.75, 0.469 x4): the property
@@ -14680,7 +14694,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    put("coop_probe 0.541 pid="); putn(GetCurrentProcessId());
+    put("coop_probe 0.545 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);
