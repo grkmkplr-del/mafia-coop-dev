@@ -100,6 +100,10 @@ IMP int WINAPI recvfrom(u32, void *, int, int, void *, int *);
 IMP int WINAPI ioctlsocket(u32, long, u32 *);
 IMP int WINAPI setsockopt(u32, int, int, const void *, int);
 IMP int WINAPI closesocket(u32);
+IMP int WINAPI connect(u32, const void *, int);   /* 0.548: UPnP */
+IMP int WINAPI send(u32, const void *, int, int);
+IMP int WINAPI recv(u32, void *, int, int);
+IMP int WINAPI getsockname(u32, void *, int *);
 
 /* ---- hook sites (Game.exe, image base 0x400000) ---- */
 #define BASE_SITE 0x0046D3FEu /* mov eax,[eax]; dec eax; cmp eax,0x18b */
@@ -126,10 +130,31 @@ static void flush(void) {
     if (g_log != (HANDLE)-1 && g_len) WriteFile(g_log, g_buf, g_len, &w, 0);
     g_len = 0;
 }
+/* 0.546 (user, release): only the basic lines reach the log (version, exe check, settings sites, lobby / network,
+   saves, restarts, mission end, deaths, failures); everything else is dropped line by line. diag=1 in coop.ini (not
+   written there by default) logs everything again, and runs the diagnostic scans. */
+static int g_diag;
+static char g_ln[512]; static u32 g_lnl;
+static const char *const g_keep[] = { "coop_probe", "image base", "build gate", "settings", "LOBBY", "net:", "SAVE:",
+    "CLSAVE:", "restart:", "WIPE:", "epoch:", "EFX: host ENDOFMISSION", "EFX: host mission start", "DEATH:", "CMN:",
+    "menu hook", "item hooks", "iat:", "CRASH", "EXC", "role", "UPNP", 0 };
+static int keep_line(const char *l, u32 n) {
+    if (g_diag) return 1;
+    for (int k = 0; g_keep[k]; k++) { const char *w = g_keep[k]; u32 i = 0; while (w[i] && i < n && l[i] == w[i]) i++; if (!w[i]) return 1; }
+    for (u32 i = 0; i + 6 <= n; i++) if (l[i] == 'F' && l[i + 1] == 'A' && l[i + 2] == 'I' && l[i + 3] == 'L' && l[i + 4] == 'E' && l[i + 5] == 'D') return 1;
+    return 0;
+}
+static void put_raw(const char *s, u32 n) {
+    for (u32 i = 0; i < n; i++) { if (g_len >= sizeof(g_buf) - 1) flush(); g_buf[g_len++] = s[i]; }
+}
 static void put(const char *s) {
     while (*s) {
-        if (g_len >= sizeof(g_buf) - 1) flush();
-        g_buf[g_len++] = *s++;
+        char c = *s++;
+        if (g_lnl < sizeof(g_ln)) g_ln[g_lnl++] = c;
+        if (c == '\n' || g_lnl >= sizeof(g_ln)) {
+            if (keep_line(g_ln, g_lnl)) put_raw(g_ln, g_lnl);
+            g_lnl = 0;
+        }
     }
 }
 static void putn(u32 v) {
@@ -805,7 +830,7 @@ static void tick(void) {
         if (g_dead_defer_on) { static u8 b[12]; for (int k = 0; k < 12; k++) b[k] = g_dead_defer[k]; g_dead_defer_on = 0; put("DEATH: a client death read while my game stood still\r\n"); dead_recv(b, 12); }   /* 0.342 */
         dlg_tp_tick(now);   /* 0.335 */
         if (g_dlg_t && (int)(now - g_dlg_t) > 180000) dialog_end("3 minutes");   /* 0.207 (0.335: signed: "now" is read before the dialogue starts in the same tick, the unsigned difference wrapped and ended it at once: client free, it walked away) */
-        if (m && p) copdiag_tick(m, p, now);
+        if (m && p && g_diag) copdiag_tick(m, p, now);
         if (m && p) aic_tick(m, p, now);
         if (m && p) trm_tick(now);   /* 0.351 */
         cls_tick(now);   /* 0.356 */
@@ -813,20 +838,20 @@ static void tick(void) {
         if (m && p) pcd_tick(m, p, now);
         if (m && p) death_tick(m, p);
         if (m && p) arrest_tick(m, p);
-        if (m && p) actor_watch(m);
-        if (m && p) ground_watch(m);
+        if (m && p && g_diag) actor_watch(m);
+        if (m && p && g_diag) ground_watch(m);
         if (m && p) items_tick(m);
         if (m && p) door_tick(m);
         if (m && p) car_tick(m, p);
         host_wipe_tick();
-        if (m && p && g_mission_t_any && now - g_mission_t_any > 3000 && now - g_npc_census_mission > 10000) { g_npc_census_mission = now; npc_census(m, p); npc_probe_paulie(); }
+        if (m && p && g_mission_t_any && now - g_mission_t_any > 3000 && now - g_npc_census_mission > 10000 && g_diag) { g_npc_census_mission = now; npc_census(m, p); npc_probe_paulie(); }
         if (m != g_mission_any) { g_mission_any = m; g_mission_t_any = now; }
         if (m && p) g_was_in_mission = 1;   /* 0.283 */
         if (m && p) npc_send(now, m, p);   /* 0.122: the client too, only its own pulled-out drivers (trfdrc_) */
         npc_apply_all(now);
         if (m && p && g_role == 0) dog_send(now, m, p);
         if (g_role == 1) dog_apply(now);
-        if (m && p) car_jump_diag(m, now);
+        if (m && p && g_diag) car_jump_diag(m, now);
         status_tick(now, p);
         if (g_role == 1 && p && !g_my_start_t) g_my_start_t = now;
         if (g_role == 1 && !p) g_my_start_t = 0;
@@ -869,7 +894,7 @@ static void tick(void) {
     }
     if (g_pos_ms_fwd > 0 && now - g_lastpos_fwd >= (u32)g_pos_ms_fwd) { log_position(); log_remote(); log_puppet(); g_lastpos_fwd = now; }
     if (now - g_lastflush > 1000) { flush(); g_lastflush = now; }
-    if (now - g_lastsummary > 30000) { summary("periodic"); g_lastsummary = now; }
+    if (g_diag && now - g_lastsummary > 30000) { summary("periodic"); g_lastsummary = now; }
 }
 
 /* 0.202 diagnostic: the garage-exit script ("load do ...", script object = actor + 0x70) did not reach CHANGE_MISSION
@@ -1007,7 +1032,7 @@ static int script_runs_local(u8 *script) {
 void __cdecl on_base(u8 *script, u32 *instr) {
     u32 op = instr[0];
     g_total++;
-    det_diag(script, op);   /* 0.223 */
+    if (g_diag) det_diag(script, op);   /* 0.223 */
     if (op == 9 && g_role == 0 && !g_replaying) det_proxy_fix(script, instr);   /* 0.229 */
     if (op == 9 && g_role == 0 && !g_replaying) area_fix(script, instr);   /* 0.235 */
     if (op == 9 && !g_replaying) prijezd_fix(script, instr);   /* 0.393 */
@@ -1130,7 +1155,7 @@ void __cdecl on_base(u8 *script, u32 *instr) {
         put("AVI: co-op: PLAY_AVI_INTRO stepped over (no intro video)\r\n");
         g_gate_now = 1; return;
     }
-    loaddo_diag(script, instr, op);   /* 0.202 */
+    if (g_diag) loaddo_diag(script, instr, op);   /* 0.202 */
     if (g_leaving_t && GetTickCount() - g_leaving_t < 60000) { g_gating = 0; return; }   /* 0.196: leaving the mission: no holds at all */
     /* 0.332: and its commandblock flag off: mise07-sara's alley, my own "detector_prepadeni" copy reached RECLOADFULL inside
        "commandblock 1" while the host's cutscene played here: the executor re-ran the held op within the same frame for
@@ -1427,7 +1452,7 @@ void __cdecl on_base(u8 *script, u32 *instr) {
 void __cdecl on_enemy(u8 *script, u32 *instrs, u32 ip) {
     u32 op = instrs[ip * 2];
     if (op < 0x1000 || op >= 0x1040) return; /* falls through to the base executor, counted there */
-    loaddo_ediag(script, instrs, ip);   /* 0.203 */
+    if (g_diag) loaddo_ediag(script, instrs, ip);   /* 0.203 */
     /* 0.207: an NPC's own speech with its subtitle (ENTITY_TALK 0x1006, ENTITY_TEXT 0x1010): the client's NPC scripts are
        frozen, so the dialogue lines never showed there. Replayed in the client's copy of the same script. */
     if (g_role == 0 && g_replay_on && !g_replaying && (op == 0x1006 || op == 0x1010) && *(u32 *)(script + 0x1C) == ip) eff_send(script, op);
@@ -1597,9 +1622,14 @@ __attribute__((naked)) void stub_pre_graphics(void) {
 
 /* ---- the two RegSetValueExA call sites that write LS3D_setup: always blocked ---- */
 static long WINAPI h_RegSetValueExA(HANDLE k, const char *name, u32 r, u32 type, const u8 *data, u32 size) {
+    if ((u32)__builtin_return_address(0) == 0x005BF493u) { extern volatile u32 g_quitting; g_quitting = GetTickCount() | 1; }   /* 0.375: the game is closing (this is its last settings write) */
+    /* 0.546 (user, release): not windowed by the mod -> the game's own settings write goes through as usual */
+    if (!g_windowed) {
+        static void *rs; if (!rs) { HANDLE ad = GetModuleHandleA("advapi32.dll"); if (!ad) ad = LoadLibraryA("advapi32.dll"); rs = ad ? GetProcAddress(ad, "RegSetValueExA") : 0; }
+        if (rs) return ((long(WINAPI *)(HANDLE, const char *, u32, u32, const u8 *, u32))rs)(k, name, r, type, data, size);
+    }
     (void)k; (void)r; (void)type; (void)data; (void)size;
     put("LS3D_setup write blocked (name=\""); if (name) putsafe(name, 40); put("\")\r\n"); flush();
-    if ((u32)__builtin_return_address(0) == 0x005BF493u) { extern volatile u32 g_quitting; g_quitting = GetTickCount() | 1; }   /* 0.375: the game is closing (this is its last settings write) */
     return 0; /* ERROR_SUCCESS */
 }
 
@@ -1814,6 +1844,7 @@ static u32 WINAPI window_thread(void *arg) {
             int x = cfg("window_x0", 20) + g_slot * cfg("window_dx", 830);
             int y = cfg("window_y", 40);
             g_game_hwnd = w;
+            if (!g_windowed) { g_win_result = -1; return 0; }   /* 0.547: full screen / the game's own window: not moved */
             SetWindowPos(w, 0, x, y, 0, 0, 0x0001 /* NOSIZE */ | 0x0004 /* NOZORDER */ | 0x0010 /* NOACTIVATE */);
             g_win_result = x + 1;
             return 0;
@@ -7550,8 +7581,8 @@ void __attribute__((cdecl)) cs_frame(void) {
     cam_reset_frame(now);  /* 0.368 */
     cam_reset_race(now);   /* 0.518 */
     cam_diag_race(now);    /* 0.522 */
-    hostile_diag(now);     /* 0.529 */
-    alarm_diag(now);       /* 0.532 */
+    if (g_diag) hostile_diag(now);     /* 0.529 */
+    if (g_diag) alarm_diag(now);       /* 0.532 */
     holster_tick(now);     /* 0.530 */
     if (g_sock != 0xFFFFFFFFu && g_role >= 0 && now - g_tick_t > 200 && now - g_net_rx_t >= 30) net_rx(now);
     cs_tick(now);
@@ -8353,7 +8384,7 @@ static void cx_recv(void *buf, int len) {
     if (pk->id == 4) ((void(THISCALL *)(u32, u32, u32, u32))g_cx_fn[4])(pm, g_proxy, pk->a2 & 0xFF, pk->a3 & 0xFF);
     else ((void(THISCALL *)(u32, u32))g_cx_fn[pk->id])(pm, g_proxy);
     if (g_cx_rx[pk->id]++ < 30) { put("CX: client's crime "); putx(g_cx_fn[pk->id]); put(" replayed for the proxy: entry f8="); putx(*(u16 *)(en + 0x8)); put(" level "); putn(*(u16 *)(en + 0x3C)); put(" f3e "); putn(*(u16 *)(en + 0x3E)); put("\r\n"); }
-    pol_diag(en);
+    if (g_diag) pol_diag(en);
 }
 static void trf_send(u32 m, u32 now) {
     rbc_send(now);
@@ -8840,8 +8871,8 @@ static void trf_tick(u32 mission, u32 now) {
         put("TRF: traffic manager "); putx(g_trf_m); put(" slots="); putn(rdf(g_trf_m + 0x220)); put(" models="); putn(rdf(g_trf_m + 0x238)); put("\r\n");
     }
     u32 m = g_trf_m;
-    trf_cardump(m, now);
-    pol_dump(now);
+    if (g_diag) trf_cardump(m, now);
+    if (g_diag) pol_dump(now);
     crime_tick(now);
     {   /* 0.131 diagnostic: police records (+0x150): any change of on / taken / driver models / slot */
         static u32 pv[64][6]; static u32 nlog; static u32 lt;
@@ -10051,7 +10082,7 @@ static void cc_tick(u32 mission, u32 me, u32 now) {
             }
         }
     }
-    entry_diag(me, now);
+    if (g_diag) entry_diag(me, now);
     if (g_role == 0 && g_cc_car && cc_in_mission(mission, g_cc_car)) {
         static u32 last, moved; if (now - last > 500) { last = now; cc_seats_off(g_cc_car);
             /* 0.192: seat flags did not stop Paulie (Molotov Party: he follows the client's Tommy into its car on the host,
@@ -12046,10 +12077,10 @@ static void car_tick(u32 mission, u32 me) {
         car = 0;
     }
     car_snap_tick(mission, me, car);
-    world_census(mission);
+    if (g_diag) world_census(mission);
     if (g_ped_dump) peds_dump(mission, now);
     ped_tick(mission, now);
-    ped_state_log(mission, now);
+    if (g_diag) ped_state_log(mission, now);
     drv_tick(now);
     trf_tick(mission, now);
     /* who drives: the one who was in first. The peer is already streaming this car -> I ride along (no car stream from me,
@@ -13719,6 +13750,152 @@ static u32 mm_clone(u32 src, u32 id, char *txt) {
     if (par && okp(par, 0x40)) vec_insert(par + 0x34, 0xFFFF, it);
     return it;
 }
+/* ---- 0.548 (user): UPnP, "Auto port (UPnP)" on the Host page: the router is asked to forward the host's UDP port
+   (SSDP M-SEARCH -> its description -> WANIPConnection / WANPPPConnection AddPortMapping), in a thread; the result and
+   the router's public address are shown in the host lobby. Removed again when the host leaves the lobby. ---- */
+static int g_upnp_on;
+static char g_upnp_txt[72];
+static volatile u32 g_upnp_gen;          /* bumped on every start / leave: an old thread stops */
+static char g_up_ctl[160], g_up_svc[80]; static u32 g_up_ip, g_up_lip, g_up_mapped; static unsigned short g_up_port;
+static int up_len(const char *a) { int n = 0; while (a[n]) n++; return n; }
+static char up_lc(char c) { return c >= 'A' && c <= 'Z' ? (char)(c + 32) : c; }
+static const char *up_find(const char *h, int n, const char *w) {   /* case-insensitive */
+    int m = up_len(w);
+    for (int i = 0; i + m <= n; i++) { int k = 0; while (k < m && up_lc(h[i + k]) == up_lc(w[k])) k++; if (k == m) return h + i; }
+    return 0;
+}
+static char *up_cat(char *d, const char *a) { while (*a) *d++ = *a++; *d = 0; return d; }
+static char *up_num(char *d, u32 v) { char t[12]; int i = 11; t[i] = 0; do { t[--i] = (char)('0' + v % 10); v /= 10; } while (v); return up_cat(d, t + i); }
+static char *up_ipstr(char *d, u32 ip) { for (int k = 0; k < 4; k++) { d = up_num(d, (ip >> (8 * k)) & 255); if (k < 3) d = up_cat(d, "."); } return d; }
+static u32 up_parse_ip(const char *p, const char **end) {
+    u32 ip = 0; for (int k = 0; k < 4; k++) { u32 v = 0; int dg = 0; while (*p >= '0' && *p <= '9') { v = v * 10 + (u32)(*p++ - '0'); dg++; } if (!dg || v > 255) return 0; ip |= v << (8 * k); if (k < 3) { if (*p != '.') return 0; p++; } }
+    if (end) *end = p; return ip;
+}
+/* "http://a.b.c.d[:port]/path" -> ip, port, path */
+static int up_url(const char *u, u32 *ip, unsigned short *port, char *path, int pmax) {
+    const char *p = up_find(u, up_len(u), "http://"); if (!p) return 0; p += 7;
+    *ip = up_parse_ip(p, &p); if (!*ip) return 0;
+    *port = 80; if (*p == ':') { u32 v = 0; p++; while (*p >= '0' && *p <= '9') v = v * 10 + (u32)(*p++ - '0'); *port = (unsigned short)v; }
+    int n = 0; if (*p != '/') path[n++] = '/';
+    while (*p && *p > ' ' && n < pmax - 1) path[n++] = *p++;
+    path[n] = 0; return 1;
+}
+static void up_timeouts(u32 s, int ms) { setsockopt(s, 0xFFFF, 0x1006 /* SO_RCVTIMEO */, &ms, 4); setsockopt(s, 0xFFFF, 0x1005 /* SO_SNDTIMEO */, &ms, 4); }
+static int up_discover(char *loc, int lmax) {
+    static const char *const st[3] = { "urn:schemas-upnp-org:device:InternetGatewayDevice:1", "urn:schemas-upnp-org:service:WANIPConnection:1", "urn:schemas-upnp-org:device:InternetGatewayDevice:2" };
+    u32 s = socket(2, 2, 17); if (s == 0xFFFFFFFFu) return 0;
+    up_timeouts(s, 700);
+    sockaddr_in mc = { 2, hton16(1900), 0xFAFFFFEFu /* 239.255.255.250 */, {0} };
+    static char buf[1600]; int got = 0;
+    for (int round = 0; round < 3 && !got; round++) {
+        for (int k = 0; k < 3; k++) {
+            char m[300], *d = m; d = up_cat(d, "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: "); d = up_cat(d, st[k]); d = up_cat(d, "\r\n\r\n");
+            sendto(s, m, (int)(d - m), 0, &mc, sizeof(mc));
+        }
+        for (int t = 0; t < 4 && !got; t++) {
+            sockaddr_in fr; int fl = sizeof(fr);
+            int n = recvfrom(s, buf, sizeof(buf) - 1, 0, &fr, &fl); if (n <= 0) continue; buf[n] = 0;
+            const char *l = up_find(buf, n, "\nLOCATION:"); if (!l) continue; l += 10; while (*l == ' ') l++;
+            int i = 0; while (l[i] && l[i] != '\r' && l[i] != '\n' && i < lmax - 1) { loc[i] = l[i]; i++; } loc[i] = 0;
+            got = i > 0;
+        }
+    }
+    closesocket(s); return got;
+}
+static int up_http(u32 ip, unsigned short port, const char *req, int rlen, char *resp, int rmax) {
+    u32 s = socket(2, 1, 6); if (s == 0xFFFFFFFFu) return -1;
+    up_timeouts(s, 3000);
+    sockaddr_in a = { 2, hton16(port), ip, {0} };
+    if (connect(s, &a, sizeof(a)) != 0) { closesocket(s); return -1; }
+    sockaddr_in me; int ml = sizeof(me); if (getsockname(s, &me, &ml) == 0) g_up_lip = me.addr;
+    for (int o = 0; o < rlen;) { int w = send(s, req + o, rlen - o, 0); if (w <= 0) { closesocket(s); return -1; } o += w; }
+    int n = 0; for (;;) { int r = recv(s, resp + n, rmax - 1 - n, 0); if (r <= 0) break; n += r; if (n >= rmax - 1) break; }
+    resp[n < 0 ? 0 : n] = 0; closesocket(s); return n;
+}
+/* SOAP call; returns 0 ok, the UPnP error code, or -1 (no answer) */
+static int up_soap(const char *act, const char *args, char *resp, int rmax) {
+    static char body[1200], req[1800];
+    char *d = body;
+    d = up_cat(d, "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:");
+    d = up_cat(d, act); d = up_cat(d, " xmlns:u=\""); d = up_cat(d, g_up_svc); d = up_cat(d, "\">"); d = up_cat(d, args);
+    d = up_cat(d, "</u:"); d = up_cat(d, act); d = up_cat(d, "></s:Body></s:Envelope>");
+    int bl = (int)(d - body);
+    char *q = req;
+    q = up_cat(q, "POST "); q = up_cat(q, g_up_ctl); q = up_cat(q, " HTTP/1.0\r\nHost: "); q = up_ipstr(q, g_up_ip); q = up_cat(q, ":"); q = up_num(q, g_up_port);
+    q = up_cat(q, "\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \""); q = up_cat(q, g_up_svc); q = up_cat(q, "#"); q = up_cat(q, act);
+    q = up_cat(q, "\"\r\nContent-Length: "); q = up_num(q, (u32)bl); q = up_cat(q, "\r\n\r\n"); q = up_cat(q, body);
+    int n = up_http(g_up_ip, g_up_port, req, (int)(q - req), resp, rmax);
+    if (n <= 12) return -1;
+    if (resp[9] == '2' && resp[10] == '0' && resp[11] == '0') return 0;
+    const char *e = up_find(resp, n, "<errorCode>"); int code = 0;
+    if (e) { e += 11; while (*e >= '0' && *e <= '9') code = code * 10 + (*e++ - '0'); }
+    return code ? code : 500;
+}
+static int up_add(u32 port, u32 lease, char *resp, int rmax) {
+    char a[600], *d = a;
+    d = up_cat(d, "<NewRemoteHost></NewRemoteHost><NewExternalPort>"); d = up_num(d, port); d = up_cat(d, "</NewExternalPort><NewProtocol>UDP</NewProtocol><NewInternalPort>"); d = up_num(d, port);
+    d = up_cat(d, "</NewInternalPort><NewInternalClient>"); d = up_ipstr(d, g_up_lip); d = up_cat(d, "</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>Mafia co-op</NewPortMappingDescription><NewLeaseDuration>");
+    d = up_num(d, lease); d = up_cat(d, "</NewLeaseDuration>");
+    return up_soap("AddPortMapping", a, resp, rmax);
+}
+static void up_set(u32 gen, const char *a, const char *b, const char *c) { if (gen == g_upnp_gen) mm_wset(g_upnp_txt, a, b, c); }
+static int up_private(u32 ip) { u32 a = ip & 255, b = (ip >> 8) & 255; return a == 10 || a == 127 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b < 32) || (a == 100 && b >= 64 && b < 128) || ip == 0; }
+static u32 WINAPI upnp_thread(void *arg) {
+    u32 gen = (u32)arg, port = g_net_port;
+    static char loc[200], path[160], resp[8192];
+    up_set(gen, "UPnP: searching", 0, 0);
+    if (!up_discover(loc, sizeof(loc))) { up_set(gen, "UPnP: no router", 0, 0); put("UPNP: no router answered\r\n"); return 0; }
+    u32 ip; unsigned short pt;
+    if (!up_url(loc, &ip, &pt, path, sizeof(path))) { up_set(gen, "UPnP: router error", 0, 0); put("UPNP: location not usable\r\n"); return 0; }
+    char req[400], *q = req; q = up_cat(q, "GET "); q = up_cat(q, path); q = up_cat(q, " HTTP/1.0\r\nHost: "); q = up_ipstr(q, ip); q = up_cat(q, ":"); q = up_num(q, pt); q = up_cat(q, "\r\n\r\n");
+    int n = up_http(ip, pt, req, (int)(q - req), resp, sizeof(resp));
+    if (gen != g_upnp_gen) return 0;
+    const char *sv = n > 0 ? up_find(resp, n, "urn:schemas-upnp-org:service:WANIPConnection:") : 0;
+    if (!sv && n > 0) sv = up_find(resp, n, "urn:schemas-upnp-org:service:WANPPPConnection:");
+    const char *cu = sv ? up_find(sv, n - (int)(sv - resp), "<controlURL>") : 0;
+    if (!sv || !cu) { up_set(gen, "UPnP: not supported", 0, 0); put("UPNP: no WANIP/WANPPP service\r\n"); return 0; }
+    { int i = 0; while (sv[i] && sv[i] != '<' && i < (int)sizeof(g_up_svc) - 1) { g_up_svc[i] = sv[i]; i++; } g_up_svc[i] = 0; }
+    cu += 12; { char c[160]; int i = 0; while (cu[i] && cu[i] != '<' && i < 159) { c[i] = cu[i]; i++; } c[i] = 0;
+      if (up_find(c, i, "http://")) { u32 ip2; unsigned short p2; if (up_url(c, &ip2, &p2, g_up_ctl, sizeof(g_up_ctl))) { ip = ip2; pt = p2; } }
+      else { int j = 0; if (c[0] != '/') g_up_ctl[j++] = '/'; for (int k = 0; c[k] && j < (int)sizeof(g_up_ctl) - 1; k++) g_up_ctl[j++] = c[k]; g_up_ctl[j] = 0; } }
+    g_up_ip = ip; g_up_port = pt;
+    u32 lease = 7200; int r = up_add(port, lease, resp, sizeof(resp));
+    if (r == 725) { lease = 0; r = up_add(port, 0, resp, sizeof(resp)); }   /* OnlyPermanentLeasesSupported */
+    if (gen != g_upnp_gen) return 0;
+    if (r != 0) {
+        char e[16], *d = e; d = up_num(d, r < 0 ? 0 : (u32)r); (void)d;
+        (void)e; up_set(gen, r == 718 ? "UPnP: port taken" : "UPnP: refused", 0, 0);   /* 0.549: short (the menu line is narrow); the code is in the log */
+        put("UPNP: AddPortMapping failed "); putn(r < 0 ? 0 : (u32)r); put("\r\n"); return 0;
+    }
+    g_up_mapped = port;
+    put("UPNP: port "); putn(port); put(" forwarded by the router (lease "); putn(lease); put(" s)\r\n");
+    u32 ext = 0;
+    if (up_soap("GetExternalIPAddress", "", resp, sizeof(resp)) == 0) { const char *x = up_find(resp, up_len(resp), "<NewExternalIPAddress>"); if (x) ext = up_parse_ip(x + 22, 0); }
+    char t[40], *d = t; d = up_cat(d, "Opened - IP: "); if (ext) d = up_ipstr(d, ext); else d = up_cat(d, "?");
+    if (ext && up_private(ext)) up_set(gen, "UPnP: no public IP", 0, 0);
+    else up_set(gen, t, 0, 0);
+    /* a lease: renewed while this lobby lasts */
+    while (lease && gen == g_upnp_gen) {
+        for (int k = 0; k < 3000 && gen == g_upnp_gen; k++) Sleep(1000);
+        if (gen == g_upnp_gen) up_add(port, lease, resp, sizeof(resp));
+    }
+    return 0;
+}
+static u32 WINAPI upnp_del_thread(void *arg) {
+    u32 port = (u32)arg; static char resp[2048];
+    char a[300], *d = a; d = up_cat(d, "<NewRemoteHost></NewRemoteHost><NewExternalPort>"); d = up_num(d, port); d = up_cat(d, "</NewExternalPort><NewProtocol>UDP</NewProtocol>");
+    int r = up_soap("DeletePortMapping", a, resp, sizeof(resp));
+    put("UPNP: port "); putn(port); put(r == 0 ? " closed again\r\n" : " could not be closed\r\n");
+    return 0;
+}
+static void upnp_start(void) {
+    u32 gen = ++g_upnp_gen; g_upnp_txt[0] = 0; g_up_mapped = 0;
+    if (g_upnp_on) CreateThread(0, 0, upnp_thread, (void *)gen, 0, 0);
+}
+static void upnp_stop(void) {
+    ++g_upnp_gen; g_upnp_txt[0] = 0;
+    if (g_up_mapped) { CreateThread(0, 0, upnp_del_thread, (void *)g_up_mapped, 0, 0); g_up_mapped = 0; }
+}
 static int mm_peer(void) { return g_lb_peer_t && GetTickCount() - g_lb_peer_t < 3000; }
 /* the text field of line k on this page: 0 none; kind 0 any text, 1 digits, 2 digits and dots */
 static char *mm_field(int pg, int k, int *max, int *kind) {
@@ -13750,15 +13927,17 @@ static int mm_label(int k, char *w) {   /* returns 1 if the line can be chosen; 
     case PG_HOST:
         if (k == 0) mm_wset(w, "Name: ", g_lb_name, mm_cur(g_lb_name));
         else if (k == 1) mm_wset(w, "Port: ", g_lb_port, mm_cur(g_lb_port));
-        else if (k == 2) mm_wset(w, g_lb_bindfail ? "Port in use!" : "Create server", 0, 0);
-        else if (k == 3) mm_wset(w, "Back", 0, 0);
+        else if (k == 2) mm_wset(w, "Auto port (UPnP): ", g_upnp_on ? "On" : "Off", 0);   /* 0.548 */
+        else if (k == 3) mm_wset(w, g_lb_bindfail ? "Port in use!" : "Create server", 0, 0);
+        else if (k == 4) mm_wset(w, "Back", 0, 0);
         else mm_wset(w, 0, 0, 0);
         return 1;
     case PG_HOSTLOBBY:
         if (k == 0) { if (mm_peer()) mm_wset(w, g_peer_name[0] ? g_peer_name : "Player", " joined", 0); else mm_wset(w, "Waiting for player", 0, 0); return 0; }
-        if (k == 1) mm_wset(w, "New Game", 0, 0);
-        else if (k == 2) mm_wset(w, "Load Game", 0, 0);
-        else if (k == 3) mm_wset(w, "Back", 0, 0);
+        if (k == 1) { mm_wset(w, g_upnp_on ? g_upnp_txt : 0, 0, 0); return 0; }   /* 0.548: the UPnP result */
+        if (k == 2) mm_wset(w, "New Game", 0, 0);
+        else if (k == 3) mm_wset(w, "Load Game", 0, 0);
+        else if (k == 4) mm_wset(w, "Back", 0, 0);
         else mm_wset(w, 0, 0, 0);
         return 1;
     case PG_JOIN:
@@ -13853,6 +14032,7 @@ static void mm_save_ini(void) {
     WritePrivateProfileStringA("coop", "name", g_lb_name, g_ini);
     WritePrivateProfileStringA("coop", "join_ip", g_lb_ip, g_ini);
     WritePrivateProfileStringA("coop", "lobby_port", g_lb_port, g_ini);
+    WritePrivateProfileStringA("coop", "upnp", g_upnp_on ? "1" : "0", g_ini);   /* 0.548 */
 }
 static void mm_toggle(char *f) { g_edit = g_edit == f ? 0 : f; }
 /* ---- 0.190: Load Game together ----
@@ -14271,6 +14451,7 @@ static void mm_load(u32 menu) {   /* the game's own Load Game */
     ((u32(THISCALL *)(u32, u32))0x005E06E0u)(menu, MM_LOADGAME);
 }
 static void mm_leave(int pg) {
+    upnp_stop();   /* 0.548 */
     if (g_sock != 0xFFFFFFFFu) { closesocket(g_sock); g_sock = 0xFFFFFFFFu; }
     /* 0.282: a second session in the same game: the client's save receiver still said "loaded" (state 3) and the same
        save came again: it only acked "have it" and never loaded (host: "Waiting for client", client: "Host is loading
@@ -14293,17 +14474,18 @@ static int mm_activate(u32 menu, u32 id) {
     case PG_HOST:
         if (k == 0) mm_toggle(g_lb_name);
         else if (k == 1) mm_toggle(g_lb_port);
-        else if (k == 2) {
+        else if (k == 2) { g_edit = 0; g_upnp_on = !g_upnp_on; mm_save_ini(); mm_page(PG_HOST, 0); }   /* 0.548 */
+        else if (k == 3) {
             int port = mm_parse_port(); g_edit = 0;
             if (!port || !g_lb_name[0] || !g_lb_name[1]) return 1;
             mm_save_ini(); g_net_port = (u32)port; g_lb_bindfail = 0;
-            if (role_commit(0, "Host Game in the main menu")) mm_page(PG_HOSTLOBBY, 1);
-        } else if (k == 3) mm_page(PG_COOP, 1);
+            if (role_commit(0, "Host Game in the main menu")) { upnp_start(); mm_page(PG_HOSTLOBBY, 1); }
+        } else if (k == 4) mm_page(PG_COOP, 1);
         return 1;
     case PG_HOSTLOBBY:
-        if (k == 1) { put("LOBBY: New Game from the lobby\r\n"); mm_page(PG_MAIN, 0); ((void(THISCALL *)(u32, u32, u32))0x005EAE40u)(menu, 0xFFFFFFFFu, 0x12); }
-        else if (k == 2) mm_load(menu);
-        else if (k == 3) mm_leave(PG_HOST);
+        if (k == 2) { put("LOBBY: New Game from the lobby\r\n"); mm_page(PG_MAIN, 0); ((void(THISCALL *)(u32, u32, u32))0x005EAE40u)(menu, 0xFFFFFFFFu, 0x12); }
+        else if (k == 3) mm_load(menu);
+        else if (k == 4) mm_leave(PG_HOST);
         return 1;
     case PG_JOIN:
         if (k == 0) mm_toggle(g_lb_name);
@@ -14350,6 +14532,7 @@ static void mm_add(u32 menu) {
         GetPrivateProfileStringA("coop", "name", "Player", g_lb_name, 17, g_ini);
         GetPrivateProfileStringA("coop", "join_ip", "127.0.0.1", g_lb_ip, 16, g_ini);
         GetPrivateProfileStringA("coop", "lobby_port", "27801", g_lb_port, 6, g_ini);
+        g_upnp_on = cfg("upnp", 0);   /* 0.548 */
     }
     u32 b = rdf(menu + 0x14), e = rdf(menu + 0x18);
     if (!b || e < b || (e - b) / 4 > 60) { put("LOBBY: main menu items not found\r\n"); return; }
@@ -14694,7 +14877,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    put("coop_probe 0.545 pid="); putn(GetCurrentProcessId());
+    put("coop_probe 0.549 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);
@@ -14712,17 +14895,18 @@ static void start(HANDLE self) {
     }
     put("build gate passed\r\n");
     g_log_commands = cfg("log_commands", 0);
-    g_windowed = cfg("windowed", 1);
+    g_diag = cfg("diag", 0);   /* 0.546 */
+    g_windowed = cfg("windowed", 0);   /* 0.546 (user): the game's own display settings unless windowed=1 */
     g_width = cfg("width", 800);
     g_height = cfg("height", 600);
-    g_pos_ms = cfg("position_ms", 1000);
+    g_pos_ms = g_diag ? cfg("position_ms", 1000) : 0;   /* 0.546 */
     g_pos_ms_fwd = g_pos_ms;
     g_puppet_on = cfg("puppet", 1);
     g_proxy_on = cfg("proxy", 1);
     g_proxy_type = cfg("proxy_type", 27) == 2 ? 2 : 27;
     g_provoke_on = cfg("provoke", 0);
     g_items_on = cfg("items", 1);
-    g_passenger = cfg("passenger", 0);
+    g_passenger = cfg("passenger", 1);   /* 0.546: the tested value (coop.ini had 1) is the default */
     g_trf_on = (u32)cfg("traffic", 1);
     g_trf_upd = (u32)cfg("traffic_upd", 1);
     g_trf_scene = (u32)cfg("traffic_scene", 1);
@@ -14754,7 +14938,7 @@ static void start(HANDLE self) {
         g_role = cfg("role", -1); if (g_role < 0 || g_role > 1) g_role = g_slot;
         put("role "); put(g_role == 0 ? "host" : "client"); put(" gate="); putn((u32)g_gate_cfg); put("\r\n");
     }
-    CreateThread(0, 0, window_thread, 0, 0, 0); /* starts after the loader lock is released */
+    CreateThread(0, 0, window_thread, 0, 0, 0); /* starts after the loader lock is released */   /* 0.547: always (it finds g_game_hwnd: keys, lobby typing, chat); it moves the window only when windowed */
     put("config: log_commands="); putn((u32)g_log_commands); put(" windowed="); putn((u32)g_windowed);
     put(" puppet="); putn((u32)cfg("puppet", 1));
     put(" size="); putn((u32)g_width); put("x"); putn((u32)g_height); put(" position_ms="); putn((u32)g_pos_ms); put("\r\n");

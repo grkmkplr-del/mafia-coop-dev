@@ -6,6 +6,20 @@ Dates come from NOTES.md where it gives them, otherwise from the file dates of t
 
 ---
 
+## 0.514 – 0.549: all missions fixed, release cleanup, UPnP (2026-11-26, backups 0.533, 0.541, 0.545)
+- **Owner's result:** all missions tested and fixed. Next: internet test with a second PC, then release.
+- **0.514 – 0.516** Motel intro lock armed by its file "record04d.rep" (*confirmed*); **mission timer HUD sync** (TMR1: HUD +0x40A4 bit 8, time block +0x4158..+0x4170).
+- **0.517** mise05 "chevrolet_cp": a copy of Lucas' chevrolet behind the race car after Bob's last dialogue (ACTOR_DUPLICATE steps).
+- **0.518 – 0.522** Race camera after a Retry: client FOV 40 deg instead of 70 after the start cutscene; FOV1 sends the host's FOV (0x604890). *Confirmed fixed.* Race start note (Skip race, host only); client race energy 100.
+- **0.523 – 0.525** mise11-vila "arrow" (CAR_ENABLEUS, CEU1) and vault cutscene after Retry; "Kasar2" always streamed; mise12-garage opening 10 s no-skip.
+- **0.526 – 0.531** Dead-in-car NPCs (crash 0x573154); GatesMan animation step-over tried and taken back; HURTME / HOSTILE diagnostics; client holstered after every load (HUMAN_HOLSTER); client deaths in the first 12 s of a host scene no longer dropped.
+- **0.532 – 0.535** ALARMDIAG: mise14-parnik alarm on the client caused by AITUNE on passive humans (beh 0x8); tests 0.459 / 0.533 / 0.534 (AITUNE off) proved it. AITUNE for passive humans now only in mise17-vezeni.
+- **0.536 – 0.541** Follow-only cutscene scripts (det trezor, load posledni cast / 2): host starts once the client is back; record15g after F3: client out of its car, gate freeze while the host waits, early effects (ip 133..162) kept and run.
+- **0.542 – 0.545** Enemy live shooting x1.10 -> **x1.20** (HUMAN_SETPROPERTY formula); plane engine max fixed at 500 (no compounding on F3).
+- **0.546 – 0.547** **Release cleanup:** basic log lines only; windowed=0 default (game's own display settings); release coop.ini = name, join_ip, lobby_port; window thread always runs (full-screen focus fix).
+- **0.548 – 0.549** **UPnP:** host page "Auto port (UPnP)" (coop.ini upnp=): SSDP M-SEARCH, AddPortMapping, external IP shown ("Opened - IP: x.x.x.x"), short error texts (no router / no public IP / port taken, …). ws2_32: connect, send, recv, getsockname.
+- **kurulum/** release package: dinput8.dll (Ultimate ASI Loader, ThirteenAG, MIT), scripts/coop_probe.asi + coop.ini, DO_NOT_SKIP.txt (install steps, recommended Patcher and Widescreen Fix with FPS limit 120, UPnP / CGNAT help).
+
 ## 0.490 – 0.513: missions 19 – 20, gun shop, drawbridges, galery, energy carry (2026-11-23 – 2026-11-25)
 - **Owner's result:** every mission tested and playable together; small loading bugs left in 3 – 5 missions. Internet (other PCs, open port) not tested yet: all tests on one PC. Pedestrians, enemies and trams fully synced; foot police only partly.
 - **0.490 – 0.491** Client crash 0x573154 after F9 (dead guard with car 0); trams: all 31 in mise19-mesto sent in turns (was the first 24 only).

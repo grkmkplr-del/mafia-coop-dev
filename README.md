@@ -4,7 +4,7 @@
 
 A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays the story as Tommy and runs every mission script. The second player joins the same mission and sees the same world, the same NPCs, cars and police, and can fight, drive and ride along.
 
-**Status:** 🚧 Work in progress, current build **probe 0.513**. Full development history in [CHANGELOG.md](CHANGELOG.md), detailed research log in [NOTES.md](games/mafia-the-city-of-lost-heaven/NOTES.md).
+**Status:** 🚧 Work in progress, current build **probe 0.549**. Full development history in [CHANGELOG.md](CHANGELOG.md), detailed research log in [NOTES.md](games/mafia-the-city-of-lost-heaven/NOTES.md).
 
 ---
 
@@ -26,7 +26,9 @@ A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays th
 - **Co-op saves** in `savecoop\` (being tested), separate from single-player saves.
 - **Checkpoints.** Client-first checkpoints count (detector / area fixes); the host holds the scene fade until both are in the checkpoint area.
 - **Keys.** T chat, F3 host Retry, F6 co-op help, F9 teleport to Salieri's bar, F10 teleport to the other player.
-- **Story progress.** Every mission tested and playable together; small loading bugs left in 3 – 5 missions. Internet play (other PCs) not tested yet.
+- **Story progress.** All missions tested and fixed. Next: internet test with a second PC, then release.
+- **Networking.** Host by IP with a port opened by hand, or "Auto port (UPnP)" on the host page (the mod maps the UDP port on the router and shows the external IP).
+- **Release package.** `kurulum/`: Ultimate ASI Loader (dinput8.dll), coop_probe.asi, a minimal coop.ini and DO_NOT_SKIP.txt with the install steps.
 - **Tougher enemies.** AITUNE (host): enemy reactions / sight / hearing / shooting 1.0, energy x2.0 (x1.4 in the last mission; off in mise11-vila and mise18-pristav). Enemies hear the client's shots (SHT1).
 - **Sync status (owner):** pedestrians, enemies, trams fully synced; foot police only partly. Many missions need their own fixes (scene-specific ticks keyed by script names).
 - **Chat and help.** T opens an in-game chat, F6 shows the co-op keys.
