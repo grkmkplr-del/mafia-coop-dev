@@ -8,3 +8,7 @@ EXPORTS
   ioctlsocket@12
   setsockopt@20
   closesocket@4
+  connect@12
+  getsockname@12
+  send@16
+  recv@16
