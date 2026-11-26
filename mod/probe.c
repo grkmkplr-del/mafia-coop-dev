@@ -4969,6 +4969,7 @@ static u32 g_send_car;   /* the car I stream as its driver */
    stream, so the game keeps its own bookkeeping and the car still goes exactly where the driver is. */
 static u32 g_car_dt = 16, g_trf_native_upd, g_trf_own_upd;
 static u32 g_trf_cars[16]; static u32 g_trf_cars_upd[16];
+u32 g_trf_rx_pub;   /* 0.552: the last host traffic packet (deform_check) */
 static void THISCALL car_update(u32 self, u32 dt) {
     u32 now = GetTickCount();
     if (dt && dt < 200) g_car_dt = dt;
@@ -4988,11 +4989,22 @@ static int g_passenger;   /* coop.ini passenger=1: while the peer drives, the ot
 static int g_def_allow; static u32 g_def_blocked; u32 g_def_block_now;
 static int rc_fed(u32 car);
 static int aic_fed(u32 car);
+/* 0.552 (user): the client's traffic copies took damage in its own physics (moved onto the host's car every frame: with
+   lag they hop into each other / walls: right side crushed, wheels off; the host's car was fine). A host driving one
+   (its full state then) repaired it. Their damage now comes only from the host's state loads (trs_load allows it). */
+static u32 g_trf_dmg_blocked; static int g_trs_loading;
+static int trf_fed(u32 car) {
+    extern u32 g_trf_rx_pub;
+    if (g_role != 1 || g_trs_loading || !car || GetTickCount() - g_trf_rx_pub > 2000) return 0;
+    for (int k = 0; k < 16; k++) if (g_trf_cars[k] == car) return 1;
+    return 0;
+}
 void deform_check(u32 sim) {   /* called from the stubs: block damage for stream-fed cars */
     g_def_block_now = 0;
     { extern int g_pcd_block; if (g_pcd_block) { g_def_block_now = 1; return; } }
     if (g_def_allow || !sim) return;
     if (rc_fed(sim - 0x70) || aic_fed(sim - 0x70)) { g_def_block_now = 1; g_def_blocked++; }   /* 0.346: + chase cars (AIC) */
+    else if (trf_fed(sim - 0x70)) { g_def_block_now = 1; g_def_blocked++; g_trf_dmg_blocked++; }   /* 0.552 */
 }
 __attribute__((naked)) static void deform_stub(void) {   /* 0x4D5610: thiscall(sim, 6 args), ret 0x18 */
     __asm__ volatile(
@@ -5598,8 +5610,42 @@ static void world_census(u32 mission) {
 #define TRF_MAX 16
 typedef struct { u8 on, model; u16 rec; float p[3]; float q[4]; float d[3]; u32 cid; } trf_slot;   /* cid: the car's actor id (+0x18) on the host */
 typedef struct { u32 magic, seq, epoch, n, t; trf_slot s[TRF_MAX]; } pkt_trf;
-typedef struct { u32 on, model, rec, ta, tb, rx; float a[7], b[7], dir[3]; u32 act_t, car, upd_t, scene_t, lastrec, hcid; } trf_rc;
+typedef struct { u32 on, model, rec, ta, tb, rx; float a[7], b[7], dir[3]; u32 act_t, car, upd_t, scene_t, lastrec, hcid, respawn; } trf_rc;   /* 0.550: respawn */
 static trf_rc g_trs[TRF_MAX];
+/* 0.553 (user): traffic shown from a small buffer on the host's own clock, ~100 ms behind, instead of between the last two
+   packets from their arrival: on the internet the packets come unevenly (35 ms, 70 ms, two at once), every arrival
+   restarted the move, the cars sped up / stopped many times a second (jitter). When the buffer runs dry the car goes on
+   with its last speed for up to 200 ms, then waits. The host's clock: the smallest (arrival - host time) seen, creeping
+   up 5 ms a second (clock drift / a slower route). */
+#define TSB_N 10
+#define TSB_DELAY 100
+typedef struct { u32 t; float v[7]; } tsb_snap;
+static tsb_snap g_tsb[TRF_MAX][TSB_N]; static u32 g_tsb_n[TRF_MAX], g_tsb_head[TRF_MAX];
+static int g_trf_off, g_trf_off_ok; static u32 g_trf_off_t, g_tsb_extra, g_tsb_hold;
+static void tsb_clear(u32 i) { g_tsb_n[i] = 0; g_tsb_head[i] = 0; }
+static void tsb_push(u32 i, u32 t, const float *v) {
+    if (g_tsb_n[i]) { tsb_snap *l = &g_tsb[i][(g_tsb_head[i] + TSB_N - 1) % TSB_N]; if ((int)(t - l->t) <= 0) return; }
+    tsb_snap *s = &g_tsb[i][g_tsb_head[i]]; s->t = t; for (int k = 0; k < 7; k++) s->v[k] = v[k];
+    g_tsb_head[i] = (g_tsb_head[i] + 1) % TSB_N; if (g_tsb_n[i] < TSB_N) g_tsb_n[i]++;
+}
+/* 1 = out written */
+static int tsb_sample(u32 i, u32 now, float *out) {
+    u32 n = g_tsb_n[i]; if (!n || !g_trf_off_ok) return 0;
+    u32 rt = now - (u32)g_trf_off - TSB_DELAY;   /* render time on the host's clock */
+    tsb_snap *o = &g_tsb[i][(g_tsb_head[i] + TSB_N - n) % TSB_N];   /* oldest */
+    if (n == 1 || (int)(rt - o->t) <= 0) { for (int k = 0; k < 7; k++) out[k] = o->v[k]; return 1; }
+    for (u32 j = 0; j + 1 < n; j++) {
+        tsb_snap *a = &g_tsb[i][(g_tsb_head[i] + TSB_N - n + j) % TSB_N], *b = &g_tsb[i][(g_tsb_head[i] + TSB_N - n + j + 1) % TSB_N];
+        if ((int)(rt - b->t) <= 0) { float t = (float)(int)(rt - a->t) / (float)(int)(b->t - a->t); lerp7(a->v, b->v, t, out); return 1; }
+    }
+    /* past the newest: go on with its speed, at most 200 ms */
+    tsb_snap *a = &g_tsb[i][(g_tsb_head[i] + TSB_N - 2) % TSB_N], *b = &g_tsb[i][(g_tsb_head[i] + TSB_N - 1) % TSB_N];
+    int ahead = (int)(rt - b->t), span = (int)(b->t - a->t);
+    if (ahead > 200) { ahead = 200; g_tsb_hold++; } else g_tsb_extra++;
+    for (int k = 0; k < 7; k++) out[k] = b->v[k];
+    if (span > 0 && span < 500) { float f = (float)ahead / (float)span; for (int k = 0; k < 3; k++) out[k] = b->v[k] + (b->v[k] - a->v[k]) * f; }
+    return 1;
+}
 static u32 g_trf_rx, g_trf_seq_rx, g_trf_on = 1, g_trf_m, g_trf_mission;
 static u32 g_trf_spawn_ok, g_trf_spawn_fail, g_trf_despawn, g_trf_upd = 1, g_trf_scene = 1, g_trf_init = 1, g_trf_mats = 1, g_trf_phys = 1, g_trf_native = 0;
 static int trf_model_of(u32 m, u32 e, u32 *rec) {
@@ -5627,7 +5673,7 @@ static void bpatch(u32 site, u8 v) {
    Update run): as for the driven car (MCV2), the host streams each traffic car's own save, 4x a second round-robin,
    and the client loads it into its copy (seats kept: the 0x42BDC7 loop is jumped over; doors / lock as the host's). */
 typedef struct { u32 magic, seq, epoch, slot, model, rec, len; u8 d[4096]; } pkt_trs;
-typedef struct { u32 len, model, rx, loaded_seq, seq, loads; u8 d[4096]; } trs_buf;
+typedef struct { u32 len, model, rx, loaded_seq, seq, loads, rec; u8 d[4096]; } trs_buf;   /* 0.551: + rec */
 static trs_buf g_trsb[TRF_MAX];
 static u32 g_trs_tx, g_trs_rx, g_trs_loads, g_trs_bad, g_trs_on = 1;
 static void trs_send_one(u32 m, u32 i) {
@@ -5651,13 +5697,16 @@ static void trs_recv(void *buf, int len) {
     if (pk->epoch != g_host_epoch) return;
     trs_buf *b = &g_trsb[pk->slot];
     if (pk->seq <= b->seq) return;
-    b->seq = pk->seq; b->len = pk->len; b->model = pk->model; b->rx = GetTickCount();
+    b->seq = pk->seq; b->len = pk->len; b->model = pk->model; b->rec = pk->rec; b->rx = GetTickCount();
     for (u32 k = 0; k < pk->len; k++) b->d[k] = pk->d[k];
     g_trs_rx++;
 }
 static void trs_load(u32 i, u32 car, u32 model) {
     trs_buf *b = &g_trsb[i];
     if (!g_trs_on || !b->len || b->loaded_seq == b->seq || b->model != model || GetTickCount() - b->rx > 1000) return;
+    /* 0.551 (user): the state of the host's car in this slot before (same model, other record: crushed, wheels off) was
+       loaded into the new one. The record must match too. */
+    if (b->rec != g_trs[i].rec) { static u32 nr; if (nr++ < 5) { put("TRS: slot "); putn(i); put(" state of the host's previous car (record "); putn(b->rec); put(", now "); putn(g_trs[i].rec); put("): not loaded\r\n"); } b->loaded_seq = b->seq; return; }
     b->loaded_seq = b->seq;
     u32 n = b->len;
     if (n < 0x7B + 8) return;
@@ -5671,7 +5720,9 @@ static void trs_load(u32 i, u32 car, u32 model) {
     }
     u8 *p = b->d;
     blob_strip_children(p, n);   /* 0.391 */
+    g_trs_loading = 1;   /* 0.552: the host's damage goes in */
     u8 ok = ((u8(THISCALL *)(u32, u8 **))vfn(car, 0x60))(car, &p);
+    g_trs_loading = 0;
     if (lp) { ls[0] = 0x8B; ls[1] = 0x83; ls[2] = 0xCC; ls[3] = 0x21; ls[4] = 0x00; ls[5] = 0x00; VirtualProtect(ls, 6, lold, &lold); }
     g_trs_loads++;
     if (!ok && g_trs_bad++ < 5) put("TRS: load failed\r\n");
@@ -8416,25 +8467,35 @@ static void trf_recv(void *buf, int len) {
     pkt_trf *pk = (pkt_trf *)buf;
     if (g_role != 1 || len < 20 || pk->n > TRF_MAX || len < (int)(20 + pk->n * sizeof(trf_slot))) return;
     if (pk->epoch != g_host_epoch || pk->seq <= g_trf_seq_rx) return;
-    g_trf_seq_rx = pk->seq; g_trf_rx = GetTickCount();
+    g_trf_seq_rx = pk->seq; g_trf_rx = GetTickCount(); { extern u32 g_trf_rx_pub; g_trf_rx_pub = g_trf_rx; }
     u32 now = g_trf_rx;
+    {   int o = (int)(now - pk->t);   /* 0.553 */
+        if (!g_trf_off_ok || o < g_trf_off || o - g_trf_off > 3000) { g_trf_off = o; g_trf_off_ok = 1; g_trf_off_t = now; }
+        else if (now - g_trf_off_t >= 200) { g_trf_off += (int)((now - g_trf_off_t) / 200); g_trf_off_t = now; if (g_trf_off > o) g_trf_off = o; } }
     for (u32 i = 0; i < pk->n; i++) {
         trf_rc *c = &g_trs[i]; trf_slot *d = &pk->s[i];
         u32 was = c->on && c->model == d->model;
         if (d->on && (d->model != c->model || d->rec != c->rec)) c->lastrec = 0;   /* another car in this host slot now */
+        /* 0.550 (user): another car of the SAME model in this host slot (other record, or the same record re-spawned far
+           away): the host's is a fresh one; my copy kept its old damage (front crushed, wheels off), as the car state load
+           does not put wheels / glass back. Re-spawned here too. */
+        if (d->on && c->on && d->model == c->model && d->rec != c->rec) c->respawn = 1;
+        if (d->on && was && c->rx && now - c->rx < 500) { float jx = d->p[0] - c->b[0], jz = d->p[2] - c->b[2]; if (jx * jx + jz * jz > 2500.0f) c->respawn = 1; }
+        if (!d->on || d->model != c->model || d->rec != c->rec) tsb_clear(i);   /* 0.553: another car (or none) */
         c->on = d->on; c->model = d->model; c->rec = d->rec; if (d->on) c->hcid = d->cid;
         if (!d->on) continue;
         float v[7] = { d->p[0], d->p[1], d->p[2], d->q[0], d->q[1], d->q[2], d->q[3] };
         if (was && c->rx && now - c->rx < 500) {
             float dx = v[0] - c->b[0], dz = v[2] - c->b[2];
             if (dx * dx + dz * dz < 400.0f) { for (int k = 0; k < 7; k++) c->a[k] = c->b[k]; c->ta = c->tb; }
-            else { for (int k = 0; k < 7; k++) c->a[k] = v[k]; c->ta = pk->t - 50; }   /* respawned elsewhere: jump */
-        } else { for (int k = 0; k < 7; k++) c->a[k] = v[k]; c->ta = pk->t - 50; }
+            else { for (int k = 0; k < 7; k++) c->a[k] = v[k]; c->ta = pk->t - 50; tsb_clear(i); }   /* respawned elsewhere: jump */
+        } else { for (int k = 0; k < 7; k++) c->a[k] = v[k]; c->ta = pk->t - 50; tsb_clear(i); }
+        tsb_push(i, pk->t, v);   /* 0.553 */
         for (int k = 0; k < 7; k++) c->b[k] = v[k];
         for (int k = 0; k < 3; k++) c->dir[k] = d->d[k];
         c->tb = pk->t; c->rx = now;
     }
-    for (u32 i = pk->n; i < TRF_MAX; i++) g_trs[i].on = 0;
+    for (u32 i = pk->n; i < TRF_MAX; i++) { g_trs[i].on = 0; tsb_clear(i); }
 }
 
 /* 0.97: one full dump of a traffic car (the first slot that is on), both sides, ~40 s and ~80 s into the mission,
@@ -8980,9 +9041,14 @@ static void trf_tick(u32 mission, u32 now) {
         }
         int md = on ? trf_model_of(m, e, 0) : -1;
         int want = c->on && c->rx && now - c->rx < 1000;
-        if (on && (!want || md != (int)c->model)) {
+        if (on && (!want || md != (int)c->model || c->respawn)) {
             if (now - c->act_t < 150) continue;
             c->act_t = now;
+            if (c->respawn && want && md == (int)c->model) {   /* 0.550: back in ~0.2 s (not the usual 1 s) */
+                static u32 nrs; if (nrs++ < 10) { put("TRF: slot "); putn(i); put(" another car of the same model on the host: re-spawned\r\n"); }
+                c->act_t = now - 800;
+            }
+            c->respawn = 0;
             if (g_trf_despawn < 10) { put("TRF: slot "); putn(i); put(want ? " model changed " : " host emptied "); putn(md); put("->"); putn(c->model); put("\r\n"); }
             dm_restore(i);
             ((void(THISCALL *)(u32, u32, u32))0x004AB140u)(m, i, 0);
@@ -8999,7 +9065,8 @@ static void trf_tick(u32 mission, u32 now) {
                 if (l && okp(l, 0x158) && *(u8 *)l && (rdf(l + 0xC) == mycar || *(u8 *)(l + 0x14D))) { int ins = 0; for (u32 j = 0; j < n; j++) if (rdf(tab + j * 4) == l) ins = 1; if (!ins) continue; }
             }
             if (now - c->act_t < 1000) continue;
-            c->act_t = now;
+            c->act_t = now; c->respawn = 0;   /* 0.550: a fresh copy now */
+            g_trsb[i].loaded_seq = g_trsb[i].seq;   /* 0.551: a state that came before this copy is not loaded into it */
             u32 nm = rdf(m + 0x238), arr = rdf(m + 0x7C), cnt = rdf(m + 0x80);
             if (c->model >= nm || !okp(arr, nm * 4) || !okp(cnt, nm * 4)) continue;
             u32 b = rdf(arr + c->model * 4), cn = rdf(cnt + c->model * 4), pick = 0;
@@ -9115,9 +9182,12 @@ static void trf_tick(u32 mission, u32 now) {
                 u32 g = rdf(0x0063788Cu), sc = g ? rdf(g + 0x10) : 0;
                 if (g_trf_scene && sc && rdf(sc)) ((void(__attribute__((stdcall)) *)(u32, u32, float *))vfn(sc, 0xBC))(sc, f, (float *)(f + 0x40));
             }
-            float t = 1.0f;
-            if (c->tb > c->ta) { t = (float)(now - c->rx) / (float)(c->tb - c->ta); if (t > 1.0f) t = 1.0f; }
-            float v[7]; lerp7(c->a, c->b, t, v);
+            float v[7];
+            if (!tsb_sample(i, now, v)) {   /* 0.553: the buffer; the old way only until the host's clock is known */
+                float t = 1.0f;
+                if (c->tb > c->ta) { t = (float)(now - c->rx) / (float)(c->tb - c->ta); if (t > 1.0f) t = 1.0f; }
+                lerp7(c->a, c->b, t, v);
+            }
             ((frame_set_rot_t)FN_SET_ROT)(f, v + 3);
             ((frame_set_pos_t)FN_SET_POS)(f, v);
             ((frame_update_t)vfn(f, 0x18))(f);
@@ -9129,7 +9199,7 @@ static void trf_tick(u32 mission, u32 now) {
         u32 act = 0; for (u32 i = 0; i < n; i++) { u32 e = rdf(tab + i * 4); if (okp(e, 0x158) && *(u8 *)e) act++; }
         u32 hw = 0; for (u32 i = 0; i < n; i++) if (g_trs[i].on) hw++;
         put("TRF t="); putn(now - g_t0); put(" host_on="); putn(hw); put(" mine_on="); putn(act); put(" spawn_ok="); putn(g_trf_spawn_ok);
-        put(" spawn_fail="); putn(g_trf_spawn_fail); put(" despawn="); putn(g_trf_despawn); put(" native_upd="); putn(g_trf_native_upd); put(" own_upd="); putn(g_trf_own_upd); put(" dt="); putn(g_car_dt); put(" nodesp="); putn(g_trf_nodesp_n); put(" trs_rx="); putn(g_trs_rx); put(" trs_loads="); putn(g_trs_loads); put("\r\n"); } }
+        put(" spawn_fail="); putn(g_trf_spawn_fail); put(" despawn="); putn(g_trf_despawn); put(" native_upd="); putn(g_trf_native_upd); put(" own_upd="); putn(g_trf_own_upd); put(" dt="); putn(g_car_dt); put(" nodesp="); putn(g_trf_nodesp_n); put(" trs_rx="); putn(g_trs_rx); put(" trs_loads="); putn(g_trs_loads); put(" dmg_blocked="); putn(g_trf_dmg_blocked); put(" off="); putn((u32)g_trf_off); put(" extrap="); putn(g_tsb_extra); put(" hold="); putn(g_tsb_hold); put("\r\n"); } }
 }
 
 /* 0.108: pedestrians. The 4 managers (type 18, vt 0x623FA0) save and load their whole crowd themselves:
@@ -14877,7 +14947,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    put("coop_probe 0.549 pid="); putn(GetCurrentProcessId());
+    put("coop_probe 0.553 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);
