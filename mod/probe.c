@@ -182,6 +182,7 @@ static u32 g_stale[32], g_nstale;
 static int is_stale(u32 a) { for (u32 i = 0; i < g_nstale; i++) if (g_stale[i] == a) return 1; return 0; }
 static u32 g_cs_hold_last;   /* 0.172: forward (gate) */
 static u32 g_cs_replayed_t, g_scene_t;   /* 0.175 */
+static u32 g_cs15_freeze_t;   /* 0.539: the host waits at record15g (mise15-mesto): freeze my scripts now */
 static int g_cs_replay_hold;   /* 0.222: a host cutscene replayed here: keep applying the host's effects until the gate closes again */
 static int g_dark;
 static u32 g_cs_peer_busy_t;   /* 0.177: forward */
@@ -264,6 +265,8 @@ static u32 g_net_port = 27801, g_net_ip = 0x0100007Fu;   /* 0.161: chosen in the
 #define CS_MAGIC 0x3155434Du /* "MCU1" (0.160: "MCS1" was STATUS_MAGIC, every cutscene packet went to status_recv): both ways, cutscene state {waiting at RECLOAD, playing, wants to skip} (0.155) */
 static void cs_recv(void *buf, int len);
 static int cs_hold(u32 op);
+static u32 g_peer_mode, g_peer_mode_t;   /* 0.538: forward (defined with the car stream) */
+static u32 cs_name_hash(const char *fn) { u32 h = 2166136261u; for (int k = 0; k < 40 && fn[k]; k++) h = (h ^ (u8)(fn[k] | 0x20)) * 16777619u; return h ? h : 1; }
 static u32 g_alarm_base; static void alarm_mark(const char *what, u32 who);   /* 0.532 */
 static u32 g_race_note_t;   /* 0.519: race start note (bottom left, 10 s) */
 static int race_scene_on(void);
@@ -850,7 +853,14 @@ static void tick(void) {
                    player appeared, before its own opening cutscene, still behind the black fade: black screen for ever) */
                 int host_plays = g_host_ingame_since && now - g_host_ingame_since > 3000 && now - g_host_hud_t < 2000
                                  && !(g_cs_peer_busy_t && now - g_cs_peer_busy_t < 3000);   /* 0.177: and no cutscene there */
-                if (!g_gating && g_mission_t && now - g_mission_t >= (u32)g_gate_delay && host_plays) {
+                /* 0.539 (user): mise15-mesto after F3: the host waits at "load posledni cast" (record15g) for my frozen scripts;
+                   the gate waited for the host to "play" (not in a cutscene): never, the host started after 6 s anyway and its
+                   replayed cutscene and the rest of its script (objective, the chase cars) came while I was not frozen:
+                   all dropped as early (no cutscene here, the old objective stayed, my own script was at its old place).
+                   Only for record15g: frozen without the host_plays condition. */
+                int hold15 = g_cs15_freeze_t && now - g_cs15_freeze_t < 1500;
+                if (!g_gating && g_mission_t && now - g_mission_t >= (hold15 && !host_plays ? 1000u : (u32)g_gate_delay) && (host_plays || hold15)) {   /* 0.540: 1 s for record15g */
+                    if (hold15 && !host_plays) put("CS15G: the host waits for me at record15g (1 s): ");
                     g_gating = 1; g_cs_replay_hold = 0;
                     put("gate: client scripts frozen ("); putn((u32)g_gate_delay); put(" ms after the player appeared)\r\n");
                 }
@@ -1236,7 +1246,10 @@ void __cdecl on_base(u8 *script, u32 *instr) {
         }
     }
     if (g_role == 0 && !g_replaying && cs_prehold(script)) { tick(); g_gate_now = 1; return; }   /* 0.330 */
-    if (op == 44 || op == 45) { const char *fo = script_owner_name(script); g_cs_follow_ok = g_role == 0 && fo && !IsBadReadPtr(fo, 11) && lstrcmpiA(fo, "det trezor") == 0; }   /* 0.523 */
+    if (op == 44 || op == 45) { const char *fo = script_owner_name(script); g_cs_follow_ok = g_role == 0 && fo && !IsBadReadPtr(fo, 11) && (lstrcmpiA(fo, "det trezor") == 0
+        /* 0.536 (user): mise15-mesto "load posledni cast" / "...cast2" (the garage door at the bar -> record15g): autosave
+           5375 right before it; after a Retry the client's copy waited for the door use, the host for the client */
+        || lstrcmpiA(fo, "load posledni cast") == 0 || lstrcmpiA(fo, "load posledni cast2") == 0); }   /* 0.523 */
     if ((op == 44 || op == 45) && !g_replaying && cs_hold(op)) { *(u8 *)(script + 0x64) = 0; tick(); g_gate_now = 1; return; }   /* 0.155: RECLOAD / RECLOADFULL waits for the other player */
     /* 0.197: CHANGE_MISSION (52, e.g. the garage exit -> the city) runs on the host only once both players are together */
     /* 0.306: the race's own scene exit (xvlajka2 -> mise06-oslava) does not wait for both: host authority in the race */
@@ -2227,6 +2240,8 @@ static void cmn_recv(void *buf, int len) {
        mission's .cl instead of my real Tommy (350): 42 % health on every load of it. Dropped here, as the host says it. */
     if (g_role == 1 && g_cls_have_t) { g_cls_have_t = 0; g_cls_have_own = 0; put("CLSAVE: the host changes the mission: the kept Tommy is dropped (my real one goes into its saves)\r\n"); }
 }
+static pkt_eff g_e15[40]; static int g_e15_n; static u32 g_e15_t, g_e15_ep;   /* 0.540 */
+static void cp_eff(pkt_eff *d, const pkt_eff *s) { volatile u32 *dd = (volatile u32 *)d; const u32 *ss = (const u32 *)s; for (u32 i = 0; i < sizeof(pkt_eff) / 4; i++) dd[i] = ss[i]; }
 static void eff_recv(void *buf, int len) {
     pkt_eff *e = (pkt_eff *)buf;
     if (len != (int)sizeof(pkt_eff) || e->magic != EFX_MAGIC || e->seq <= g_eseq_rx) return;
@@ -2245,7 +2260,29 @@ static void eff_apply_queue(void) {
            (RECUNLOAD, the fade back in, placements) dropped as "early": black screen / camera stuck on the last shot. */
         /* 0.267: GARAGE_ENABLESTEAL (0x6F, Ralph teaching a car's lock) always: the client's own Ralph script never got
            there in the same mission (the client could steal that model only from the next mission on) */
-        if (!g_gating && !g_cs_replay_hold && e->op != 0x6F) { g_eff_early++; continue; } /* our own scripts still run: they do this themselves */
+        /* 0.540 (user): mise15-mesto after F3: the host's "load posledni cast" runs ip 133..162 (frm_seton of the cutscene
+           actors, subtitle, music, LOADDIFFERENCES "dif15g.chg") right after its load, before my gate closed: dropped as
+           early, so the replayed record15g had no Tommy / cars / people here. Kept, and run just before its record15g. */
+        if (!g_gating && !g_cs_replay_hold && e->op != 0x6F) {
+            if (g_role == 1 && e->ip >= 133 && e->ip <= 162 && lstrcmpiA(e->name, "load posledni cast") == 0) {
+                u32 t15 = GetTickCount();
+                if (g_e15_n && (t15 - g_e15_t > 60000 || g_e15_ep != e->epoch)) g_e15_n = 0;
+                if (!g_e15_n) { g_e15_t = t15; g_e15_ep = e->epoch; }
+                if (g_e15_n < 40) cp_eff(&g_e15[g_e15_n++], e);
+            }
+            g_eff_early++; continue;
+        } /* our own scripts still run: they do this themselves */
+        if (g_role == 1 && g_e15_n && e->op == 0x2D && lstrcmpiA(e->name, "load posledni cast") == 0) {
+            int nb = g_e15_n; g_e15_n = 0;
+            u32 freeq = (g_eq_tail - g_eq_head - 1) & (EQ - 1);
+            if (GetTickCount() - g_e15_t < 60000 && g_e15_ep == e->epoch && freeq >= (u32)nb + 1) {
+                static pkt_eff cur; cp_eff(&cur, e);
+                g_eq_tail = (g_eq_tail - 1) & (EQ - 1); cp_eff(&g_equeue[g_eq_tail], &cur);
+                for (int k = nb - 1; k >= 0; k--) { g_eq_tail = (g_eq_tail - 1) & (EQ - 1); cp_eff(&g_equeue[g_eq_tail], &g_e15[k]); }
+                put("EFX: record15g: the host's "); putn((u32)nb); put(" effects before it (dif15g.chg, its actors) that came early here run first\r\n");
+                continue;
+            }
+        }
         if (e->epoch != g_host_epoch || g_host_epoch_t > g_my_start_t + 20000) {   /* 0.218: + 20 s: on a mission change the client often loads first (0.217: mission 2's effects were all dropped) */
             /* the host (re)started this mission after we did: its opening effects would replay a cutscene here */
             g_eff_stale++;
@@ -7259,6 +7296,18 @@ static int cs_hold(u32 op) {
         float *me = player_pos(); int near = 1; float d2 = 0;
         if (me && g_rx && now - g_tb < 3000) { float dx = me[0] - g_rpos[0], dy = me[1] - g_rpos[1], dz = me[2] - g_rpos[2]; d2 = dx * dx + dy * dy + dz * dz; near = d2 < (chase_part() ? 50.0f * 50.0f : 25.0f * 25.0f); }   /* 0.421: x2 in mise15-mesto */
         if (g_prehold_go_t && now - g_prehold_go_t < 30000) near = 1;   /* 0.368: the pre-hold just waited (or gave up after 60 s) */
+        /* 0.537 (user): mise15-mesto after a Retry: "the client follows my script" went at once while the client was still
+           restarting (no fresh position: near defaulted to 1); its replay of the cutscene never came, the client stayed
+           black and the host could not skip. For these follow-only scripts: the client's position must be fresh (1 s)
+           and my scene at least 6 s old (the client restarts a few s after me). */
+        /* 0.538 (user): mise15-mesto "load posledni cast": the client came in by car: the host waits until it is out (the
+           client gets out by itself for record15g, below in cs_tick) */
+        int in_car15 = g_cs_id == cs_name_hash("record15g") && g_peer_mode_t && now - g_peer_mode_t < 3000 && g_peer_mode != 0;
+        if (in_car15) { near = 0; static u32 lw2; if (now - lw2 > 3000) { lw2 = now; put("CUTSCENE: record15g: the client is in a car, waiting until it is out\r\n"); } }
+        if (g_cs_follow_ok && !g_cs_peer.pad && (!(me && g_rx && now - g_tb < 1000) || (g_scene_t && (int)(now - g_scene_t) < 6000))) {
+            near = 0;
+            static u32 lw; if (now - lw > 3000) { lw = now; put("CUTSCENE: the client follows my script, but first it must be back here (restart)\r\n"); }
+        }
         if (near || now - g_cs_wait_t >= 60000) why = near ? "the client follows my script" : "60 s, the client did not come, going on alone";
         else {
             static u32 lg; if (now - lg > 5000) { lg = now; put("CUTSCENE: the client is "); putn((u32)x87_sqrt(d2)); put(" m away, waiting until it is within 25 m\r\n"); }
@@ -8002,6 +8051,31 @@ static void cs_end_place_car(u32 now) {
     }
 }
 static void cs_tick(u32 now) {
+    /* 0.538 (user): mise15-mesto, the bar garage cutscene record15g ("load posledni cast"): after a Retry, coming in by car,
+       my Tommy stayed in the car (doors opened, still driving) and could not watch it. While the host waits at / plays
+       this one, I get out of my car (only for this cutscene file). */
+    /* 0.539 (user): only while the host WAITS for me before it (0.538 also did it while the host played it / right after:
+       the script had just put me at the wheel of "hudcou2" for the chase, I was put out, the host's hudcou2 ran me over).
+       The car I got out of is put 2 km down here (it stood in the way / hit me after F3). */
+    if (g_role == 1 && g_cs_peer_t && now - g_cs_peer_t < 1000 && g_cs_peer.waiting && !g_cs_peer.playing && g_cs_peer.csid == cs_name_hash("record15g")
+        && !g_reload_t && !g_restart_pending && !g_dark) g_cs15_freeze_t = now | 1;
+    if (g_role == 1 && g_cs_peer_t && now - g_cs_peer_t < 1000 && g_cs_peer.waiting && !g_cs_peer.playing && g_cs_peer.csid == cs_name_hash("record15g")
+        && !cs_playing() && !(g_cs_end_t && g_scene_t && (int)(g_cs_end_t - g_scene_t) > 0 && (int)(now - g_cs_end_t) < 20000)) {   /* 0.540: only a cutscene end of THIS load (the one before F3 held it 20 s) */
+        static u32 lt; u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0, car = me ? rdf(me + 0x98) : 0;
+        const char *cn0 = car && okp(car, 0x2200) ? frame_name(rdf(car + 0x68)) : 0;
+        if (car && okp(car, 0x2200) && (int)(now - lt) > 1000 && !g_dark && !(cn0 && lstrcmpiA(cn0, "hudcou2") == 0)) {
+            lt = now; u32 cf = rdf(car + 0x68);
+            if (okp(cf, 0x130)) ((void(THISCALL *)(u32, u32))0x0057E500u)(me, cf);
+            put("CS15G: the host waits at the garage cutscene: out of my car \""); putsafe(cn0, 24); put("\"");
+            if (rdf(me + 0x98)) put(" (still in, again in 1 s)\r\n");
+            else if (okp(cf, 0x130)) {
+                float *w = (float *)(cf + 0x40), far_[3] = { w[0], w[1] - 2000.0f, w[2] }, q0[4];
+                float *rq = (float *)((u32(THISCALL *)(u32))0x0047A810u)(cf); for (int j = 0; j < 4; j++) q0[j] = rq ? rq[j] : (j ? 0.0f : 1.0f);
+                rcc_place(car, far_, q0);
+                put(", the car put away (2 km down)\r\n");
+            } else put("\r\n");
+        }
+    }
     static u32 last, lt;
     int playing = cs_playing();
     int fresh = g_cs_peer_t && now - g_cs_peer_t < 1000;
@@ -11411,7 +11485,10 @@ static void aitune_tick(u32 now) {
 
     for (u32 i = 0; i < n; i++) {
         u32 a = acts[i]; if (!okp(a, 0x700) || rdf(a + 0x10) != 27 || a == g_proxy) continue;
-        u32 beh = rdf(a + 0x5FC); if (beh != 0x10 && beh != 0x8) continue;
+        /* 0.535 (user): passive (0x8) only in the prison (mise17-vezeni, its sitting enemies): elsewhere they are crews,
+           guards, civilians (mise14-parnik: civil5 / sailor2 / civil9 tuned -> alarm on the client right after each load;
+           0.534 test with the tuning off: none). Enemies (0x10) everywhere as before. */
+        u32 beh = rdf(a + 0x5FC); if (beh != 0x10 && !(beh == 0x8 && vezi_on())) continue;
         if (*(float *)(a + 0x644) <= 0.0f) continue;
         int was = 0; for (u32 q = 0; q < nd; q++) if (done[q] == a) { was = 1; break; }
         if (was) continue;
@@ -14603,7 +14680,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    put("coop_probe 0.533 pid="); putn(GetCurrentProcessId());
+    put("coop_probe 0.541 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);
