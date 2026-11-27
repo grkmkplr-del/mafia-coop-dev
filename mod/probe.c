@@ -28,6 +28,36 @@ IMP BOOL WINAPI ReadFile(HANDLE, void *, u32, u32 *, void *);
 IMP u32 WINAPI GetFileSize(HANDLE, u32 *);
 IMP BOOL WINAPI FlushFileBuffers(HANDLE);
 IMP u32 WINAPI GetTickCount(void);
+IMP int WINAPI QueryPerformanceCounter(long long *c);
+IMP int WINAPI QueryPerformanceFrequency(long long *f);
+/* 0.587 (the method of MafiaHub's Mafia Online - no code taken): the streams' clock in ms from the performance counter.
+   GetTickCount steps 15.6 ms; at 60 fps a frame is 16.7 ms, so a render time stood still or jumped two steps: a steady
+   micro-stutter of everything interpolated. g_hrf = the fraction of a ms of the last hrms(). */
+static float g_hrf;
+static u32 hrms(void) {
+    static long long c0; static double k; long long c;
+    if (!k) { long long f = 0; QueryPerformanceFrequency(&f); if (f <= 0) f = 1000; k = 1000.0 / (double)f; QueryPerformanceCounter(&c0); }
+    QueryPerformanceCounter(&c);
+    double d = (double)(c - c0) * k; int ms = (int)d; g_hrf = (float)(d - (double)ms); return (u32)ms;
+}
+/* 0.587: an adaptive render delay per stream: sample interval + the decaying peak of how much later a sample came than
+   the earliest one + 8 ms, 40..300 ms, moved slowly (faster when the buffer ran dry). Was: 100 ms fixed. */
+typedef struct { float d, iv, pk; u32 lt, last_t; } sdl_t;
+static void sdl_reset(sdl_t *s) { s->d = 0; s->iv = 0; s->pk = 0; s->lt = 0; s->last_t = 0; }
+static void sdl_push(sdl_t *s, u32 t, int o, int vo) {
+    if (s->last_t && (int)(t - s->last_t) > 0) { float gp = (float)(int)(t - s->last_t); if (gp > 1000.0f) gp = 1000.0f; s->iv = s->iv > 0 ? s->iv * 0.9f + gp * 0.1f : gp; }
+    if (!s->last_t || (int)(t - s->last_t) > 0) s->last_t = t;
+    float lt = (float)(o - vo); if (lt < 0) lt = 0; if (lt > 500.0f) lt = 500.0f;
+    s->pk = s->pk * 0.97f; if (lt > s->pk) s->pk = lt;
+}
+static u32 sdl_delay(sdl_t *s, u32 now, int underrun) {
+    float tg = (s->iv > 0 ? s->iv : 33.0f) + s->pk + 8.0f; if (tg < 40.0f) tg = 40.0f; if (tg > 300.0f) tg = 300.0f;
+    if (s->d <= 0) s->d = tg > 100.0f ? tg : 100.0f;
+    else { float fr = (float)(int)(now - s->lt); if (fr < 1) fr = 1; if (fr > 100) fr = 100; float st = fr * (underrun ? 0.1f : 0.01f), up = underrun ? st * 2 : st, df = tg - s->d;
+        if (df > up) df = up; if (df < -st) df = -st; s->d += df; }
+    s->lt = now; return (u32)s->d;
+}
+static float g_rt_frac;   /* 0.587: the fraction of a ms of the render time handed to the samplers */
 IMP BOOL WINAPI VirtualProtect(void *, u32, u32, u32 *);
 IMP BOOL WINAPI FlushInstructionCache(HANDLE, const void *, u32);
 IMP HANDLE WINAPI GetCurrentProcess(void);
@@ -2672,7 +2702,8 @@ static npc_slot g_nc[NPC_CACHE];
 #define NB_N 6
 typedef struct { u32 t; float p[7]; float b[ACT_BONES][7]; } nb_snap;
 static nb_snap g_nb[NPC_CACHE][NB_N]; static u32 g_nb_n[NPC_CACHE], g_nb_h[NPC_CACHE], g_nb_key[NPC_CACHE], g_nb_iv[NPC_CACHE];
-static int g_nvo, g_nvo_ok; static u32 g_nvo_t;
+static int g_nvo, g_nvo_ok; static u32 g_nvo_t; static sdl_t g_nsd[NPC_CACHE];   /* 0.587 */
+static float g_nb_cr[3]; static int g_nb_cr_ok;   /* 0.589: the Catmull-Rom place of the NPC being shown */
 static u32 g_nc_n, g_nc_built, g_nc_mission;
 static void npc_cache_build(u32 now, u32 mission, u32 player) {
     u32 acts[512], n = npc_list(mission, acts, 512);
@@ -2770,7 +2801,7 @@ static void npc_send(u32 now, u32 mission, u32 player) {
         for (int k = 0; k < 3; k++) g_apkt.pos[k] = lp[k];
         for (int k = 0; k < 4; k++) g_apkt.rot[k] = lq[k];
         g_apkt.energy = *(float *)(acts[i] + 0x644);
-        g_apkt.t = now;   /* 0.586 */
+        g_apkt.t = hrms();   /* 0.586; 0.587: the high-resolution clock */
         if (g_apkt.energy <= 0.0f) {   /* 0.195 diagnostic: dead NPCs keep streaming? */
             static u32 dh[32], dn; u32 h = g_apkt.namehash, k = 0; for (; k < dn && dh[k] != h; k++) ;
             if (k == dn && dn < 32) { dh[dn++] = h; put("NPC tx: \""); putsafe(g_apkt.name, 24); put("\" is dead, still streaming it\r\n"); }
@@ -2931,10 +2962,11 @@ static void npc_recv(void *buf, int len) {
     {   /* 0.586: into the buffer */
         u32 si = (u32)(c - g_nc);
         if (si < NPC_CACHE) {
-            if (g_nb_key[si] != c->namehash) { g_nb_key[si] = c->namehash; g_nb_n[si] = 0; g_nb_iv[si] = 0; }
-            int o = (int)(now - a->t);
-            if (!g_nvo_ok || o < g_nvo || o - g_nvo > 3000) { g_nvo = o; g_nvo_ok = 1; g_nvo_t = now; }
-            else if (now - g_nvo_t >= 200) { g_nvo += (int)((now - g_nvo_t) / 200); g_nvo_t = now; if (g_nvo > o) g_nvo = o; }
+            if (g_nb_key[si] != c->namehash) { g_nb_key[si] = c->namehash; g_nb_n[si] = 0; g_nb_iv[si] = 0; sdl_reset(&g_nsd[si]); }
+            u32 hn = hrms(); int o = (int)(hn - a->t);   /* 0.587 */
+            if (!g_nvo_ok || o < g_nvo || o - g_nvo > 3000) { g_nvo = o; g_nvo_ok = 1; g_nvo_t = hn; }
+            else if (hn - g_nvo_t >= 200) { g_nvo += (int)((hn - g_nvo_t) / 200); g_nvo_t = hn; if (g_nvo > o) g_nvo = o; }
+            sdl_push(&g_nsd[si], a->t, o, g_nvo);
             u32 n = g_nb_n[si]; nb_snap *l = n ? &g_nb[si][(g_nb_h[si] + NB_N - 1) % NB_N] : 0;
             if (l && (int)(a->t - l->t) > 2000) { g_nb_n[si] = 0; n = 0; l = 0; }
             if (!l || (int)(a->t - l->t) > 0) {
@@ -3507,12 +3539,14 @@ static void npc_apply_all(u32 now) {
         float v[7];
         lerp7(c->a, c->b, t, v);
         /* 0.586: from the buffer, on the host's clock */
-        nb_snap *ba = 0, *bb = 0; float bt = 0;
+        nb_snap *ba = 0, *bb = 0; float bt = 0; g_nb_cr_ok = 0;
         {   u32 si = (u32)(c - g_nc), n = si < NPC_CACHE && g_nb_key[si] == c->namehash ? g_nb_n[si] : 0;
             if (n && g_nvo_ok) {
-                u32 dl = g_nb_iv[si] > 120 ? g_nb_iv[si] + 60 : 100; if (dl > 500) dl = 500;
-                u32 rt = now - (u32)g_nvo - dl;
                 #define NB_AT(j) (&g_nb[si][(g_nb_h[si] + NB_N - n + (j)) % NB_N])
+                /* 0.587: the high-resolution clock and the adaptive delay (was: 100 ms, far ones their interval + 60) */
+                u32 hn = hrms(); float fr = g_hrf;
+                int under = (int)(hn - (u32)g_nvo - (u32)g_nsd[si].d - NB_AT(n - 1)->t) > 0;
+                u32 rt = hn - (u32)g_nvo - sdl_delay(&g_nsd[si], hn, under);
                 nb_snap *o0 = NB_AT(0), *nw = NB_AT(n - 1);
                 if ((int)(rt - o0->t) <= 0) { ba = bb = o0; bt = 0; }
                 else if ((int)(rt - nw->t) >= 0) {
@@ -3521,11 +3555,24 @@ static void npc_apply_all(u32 now) {
                         nb_snap *pv = NB_AT(n - 2); int st = (int)(nw->t - pv->t), ah = (int)(rt - nw->t); if (ah > 150) ah = 150;
                         if (st > 0 && st < 600) { ba = pv; bb = nw; bt = 1.0f + (float)ah / (float)st; }
                     }
-                } else for (u32 j = 0; j + 1 < n; j++) { nb_snap *x = NB_AT(j), *y = NB_AT(j + 1); if ((int)(rt - y->t) <= 0) { ba = x; bb = y; bt = (float)(int)(rt - x->t) / (float)(int)(y->t - x->t); break; } }
+                } else for (u32 j = 0; j + 1 < n; j++) { nb_snap *x = NB_AT(j), *y = NB_AT(j + 1); if ((int)(rt - y->t) <= 0) { ba = x; bb = y; bt = ((float)(int)(rt - x->t) + fr) / (float)(int)(y->t - x->t); if (bt > 1.0f) bt = 1.0f;
+                    /* 0.589: the place on a Catmull-Rom curve (the slopes from the neighbour samples), spans up to 300 ms */
+                    float spn = (float)(int)(y->t - x->t);
+                    if (spn > 0 && spn <= 300.0f) {
+                        nb_snap *w0 = j > 0 ? NB_AT(j - 1) : x, *z0 = j + 2 < n ? NB_AT(j + 2) : y;
+                        float dw = (float)(int)(y->t - w0->t), dz = (float)(int)(z0->t - x->t), u = bt, u2 = u * u, u3 = u2 * u;
+                        float h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
+                        if (dw > 0 && dz > 0 && dw < 900.0f && dz < 900.0f) {
+                            for (int k = 0; k < 3; k++) { float mx = (y->p[k] - w0->p[k]) / dw * spn, my = (z0->p[k] - x->p[k]) / dz * spn;
+                                g_nb_cr[k] = h00 * x->p[k] + h10 * mx + h01 * y->p[k] + h11 * my; }
+                            g_nb_cr_ok = 1;
+                        }
+                    }
+                    break; } }
                 #undef NB_AT
                 if (ba) {
                     if (bt > 1.0f) { for (int k = 0; k < 3; k++) v[k] = ba->p[k] + (bb->p[k] - ba->p[k]) * bt; for (int k = 3; k < 7; k++) v[k] = bb->p[k]; }
-                    else lerp7(ba->p, bb->p, bt, v);
+                    else { lerp7(ba->p, bb->p, bt, v); if (g_nb_cr_ok) for (int k = 0; k < 3; k++) v[k] = g_nb_cr[k]; }
                 }
             }
         }
@@ -5183,7 +5230,9 @@ static void quat_turned(const float *q, const float *w, float t, float *out) {
 typedef struct { u32 t; float p[3], q[4], v[3], w[3], st[7]; } rcb_s;
 static const float *g_rcb_push_st; static float g_rcb_st[7]; static int g_rcb_ok;   /* 0.566: steering in / out (beside the calls) */
 static rcb_s g_rcb[32][RCB_N]; static u32 g_rcb_n[32], g_rcb_h[32];   /* 0.581: 0-3 the peer's cars, 8-31 the streamed police cars */
-static void rcb_clear(int i) { g_rcb_n[i] = 0; g_rcb_h[i] = 0; }
+static sdl_t g_rsd[32];   /* 0.587: render delay per buffer */
+static float g_rcb_disp[3];   /* 0.589: the place to show (Catmull-Rom through the samples' places; else = the sample's) */
+static void rcb_clear(int i) { g_rcb_n[i] = 0; g_rcb_h[i] = 0; g_rsd[i].last_t = 0; }
 static void rcb_push(int i, u32 t, const float *p, const float *q, const float *v, const float *w) {
     if (g_rcb_n[i]) { rcb_s *l = &g_rcb[i][(g_rcb_h[i] + RCB_N - 1) % RCB_N]; if ((int)(t - l->t) <= 0) return; }
     rcb_s *s = &g_rcb[i][g_rcb_h[i]]; s->t = t;
@@ -5192,30 +5241,49 @@ static void rcb_push(int i, u32 t, const float *p, const float *q, const float *
     g_rcb_h[i] = (g_rcb_h[i] + 1) % RCB_N; if (g_rcb_n[i] < RCB_N) g_rcb_n[i]++;
 }
 /* target place / turn (out7), speed and turn speed at render time rt */
+/* 0.587: the render time of buffer i now: the high-resolution clock - the sender's offset - its adaptive delay */
+static u32 rcb_rt(int i, int vo) {
+    u32 hn = hrms(); g_rt_frac = g_hrf; u32 n = g_rcb_n[i];
+    int under = 0; if (n) { rcb_s *nw = &g_rcb[i][(g_rcb_h[i] + RCB_N - 1) % RCB_N]; under = (int)(hn - (u32)vo - (u32)g_rsd[i].d - nw->t) > 0; }
+    return hn - (u32)vo - sdl_delay(&g_rsd[i], hn, under);
+}
 static int rcb_sample(int i, u32 rt, float *out7, float *ov, float *ow) {
     u32 n = g_rcb_n[i]; if (!n) return 0;
     #define RCB_AT(j) (&g_rcb[i][(g_rcb_h[i] + RCB_N - n + (j)) % RCB_N])
     rcb_s *o = RCB_AT(0);
     if ((int)(rt - o->t) <= 0 || n == 1) {
         for (int k = 0; k < 3; k++) { out7[k] = o->p[k]; ov[k] = o->v[k]; ow[k] = o->w[k]; } for (int k = 0; k < 4; k++) out7[3 + k] = o->q[k];
-        for (int k = 0; k < 7; k++) g_rcb_st[k] = o->st[k]; return 1;
+        for (int k = 0; k < 7; k++) g_rcb_st[k] = o->st[k]; for (int k = 0; k < 3; k++) g_rcb_disp[k] = out7[k]; return 1;
     }
     for (u32 j = 0; j + 1 < n; j++) {
         rcb_s *a = RCB_AT(j), *b = RCB_AT(j + 1);
         if ((int)(rt - b->t) <= 0) {
-            float u = (float)(int)(rt - a->t) / (float)(int)(b->t - a->t);
+            float u = ((float)(int)(rt - a->t) + g_rt_frac) / (float)(int)(b->t - a->t); if (u > 1.0f) u = 1.0f;   /* 0.587: + the fraction */
             float A[7], B[7]; for (int k = 0; k < 3; k++) { A[k] = a->p[k]; B[k] = b->p[k]; } for (int k = 0; k < 4; k++) { A[3 + k] = a->q[k]; B[3 + k] = b->q[k]; }
             lerp7(A, B, u, out7);
             for (int k = 0; k < 3; k++) { ov[k] = a->v[k] + (b->v[k] - a->v[k]) * u; ow[k] = a->w[k] + (b->w[k] - a->w[k]) * u; }
+            /* 0.589 (the method of MafiaHub's Mafia Online, as a curve through the places only: 0.588's Hermite with the
+               sent speeds wiggled, the speeds and places of a Mafia car do not match closely): the shown place on a
+               Catmull-Rom curve, the slopes from the neighbour samples, spans <= 300 ms; the correction keeps the line */
+            for (int k = 0; k < 3; k++) g_rcb_disp[k] = out7[k];
+            {   float spn = (float)(int)(b->t - a->t);
+                if (spn > 0 && spn <= 300.0f) {
+                    rcb_s *w0 = j > 0 ? RCB_AT(j - 1) : a, *z0 = j + 2 < n ? RCB_AT(j + 2) : b;
+                    float dw = (float)(int)(b->t - w0->t), dz = (float)(int)(z0->t - a->t), u2 = u * u, u3 = u2 * u;
+                    float h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
+                    if (dw > 0 && dz > 0 && dw < 900.0f && dz < 900.0f)
+                        for (int k = 0; k < 3; k++) { float mx = (b->p[k] - w0->p[k]) / dw * spn, my = (z0->p[k] - a->p[k]) / dz * spn; g_rcb_disp[k] = h00 * a->p[k] + h10 * mx + h01 * b->p[k] + h11 * my; }
+                }
+            }
             for (int k = 0; k < 7; k++) g_rcb_st[k] = a->st[k] + (b->st[k] - a->st[k]) * u;
             return 1;
         }
     }
     rcb_s *b = RCB_AT(n - 1); int ah = (int)(rt - b->t); if (ah > 200) ah = 200;
-    float age = (float)ah / 1000.0f;
+    float age = ((float)ah + g_rt_frac) / 1000.0f;
     for (int k = 0; k < 3; k++) { out7[k] = b->p[k] + b->v[k] * age; ov[k] = b->v[k]; ow[k] = b->w[k]; }
     quat_turned(b->q, b->w, age, out7 + 3);
-    for (int k = 0; k < 7; k++) g_rcb_st[k] = b->st[k];
+    for (int k = 0; k < 7; k++) g_rcb_st[k] = b->st[k]; for (int k = 0; k < 3; k++) g_rcb_disp[k] = out7[k];
     #undef RCB_AT
     return 1;
 }
@@ -5261,6 +5329,8 @@ static void rc_ctl_apply(int i, u32 car, int after) {
     (void)i;
 }
 static void veh_correct(int i, u32 car, u32 dt, u32 now, u32 s_rx, int vo_ok, int vo);
+static float g_vk_pose[7]; static int g_vk_ok;   /* 0.589: the pose to show this frame (place on the curve, turn) */
+static int car_contact(u32 car, const float *p);
 static void rc_vel_correct(int i, u32 car, u32 dt, u32 now) { veh_correct(i, car, dt, now, g_rc[i].s_rx, g_rvo_ok, g_rvo); }
 /* 0.581: the correction of a streamed car by its buffer i (the peer's cars 0-3, the police cars 8-31); s_rx = its last
    sample's arrival, vo = the sender's clock offset */
@@ -5271,9 +5341,10 @@ static void veh_correct(int i, u32 car, u32 dt, u32 now, u32 s_rx, int vo_ok, in
        jitter, small stutters on a straight road); the turn on by the turn speed as the place by the speed (in a bend
        the copy was eased back to an old turn: the stutter was worst there) */
     if (!vo_ok) return;
-    u32 rt = now - (u32)vo - 100;   /* 0.560: as the traffic (TSB_DELAY) */
+    u32 rt = rcb_rt(i, vo);   /* 0.560: as the traffic; 0.587: high-resolution clock, adaptive delay */
     float tq[7], tv[3], tw[3];
     if (!rcb_sample(i, rt, tq, tv, tw)) return;
+    for (int k = 0; k < 3; k++) g_vk_pose[k] = g_rcb_disp[k]; for (int k = 0; k < 4; k++) g_vk_pose[3 + k] = tq[3 + k]; g_vk_ok = 1;   /* 0.589 */
     /* 0.566 (user: straight is smooth with 0.565, bends still slip / jerk; LOADJERK: the turn jerks right after a load,
        STEERDIAG: +0x698 / +0x694 follow the yaw rate): the driver's steering on the same timeline, every Update, so the
        copy's own physics turns as the driver's did between loads */
@@ -5339,9 +5410,28 @@ static void THISCALL car_update(u32 self, u32 dt) {
     for (int i = 0; i < 4; i++) if (g_rc[i].actor == self && self != g_send_car && ((g_rc[i].last_rx && now - g_rc[i].last_rx < 600) || (g_rc[i].st_rx && now - g_rc[i].st_rx < 1000))) {
         /* 0.72: with the full state stream (MCV2) the game's own Update runs: it carries the car between loads
            (velocities included), and keeps its collision and shadow */
-        if (g_rc[i].st_rx && now - g_rc[i].st_rx < 1000) { if (g_diag) rc_jerk(i, self, dt, now); g_rcb_ok = 0; rc_vel_correct(i, self, dt, now);
+        if (g_rc[i].st_rx && now - g_rc[i].st_rx < 1000) { if (g_diag) rc_jerk(i, self, dt, now); g_rcb_ok = 0; g_vk_ok = 0; rc_vel_correct(i, self, dt, now);
             ((void(THISCALL *)(u32, u32))g_car_upd_orig)(self, dt);
             if (g_rcb_ok) rc_ctl_apply(i, self, 1);   /* 0.570: again after the step (wheels, brake lights) */
+            /* 0.589 (the method of MafiaHub's Mafia Online: "blending with native physics read as judder"): with no other
+               car near (12 m, held 1.5 s), the frame shown is the buffered pose itself, written after the game's Update;
+               the physics underneath still runs with the correction (wheels, sound, collision stay), only its small
+               wobble is not shown. Near another car the physics pose is shown, so a crash looks right. */
+            if (g_vk_ok) {
+                static u32 contact_t[4], nk, np, lp;
+                u32 f = rdf(self + 0x68);
+                if (okp(f, 0x130)) {
+                    float *w = (float *)(f + 0x40), *q = (float *)(f + 0x9C), dx = w[0] - g_vk_pose[0], dy = w[1] - g_vk_pose[1], dz = w[2] - g_vk_pose[2];
+                    float dot = q[0] * g_vk_pose[3] + q[1] * g_vk_pose[4] + q[2] * g_vk_pose[5] + q[3] * g_vk_pose[6]; if (dot < 0) dot = -dot;
+                    if (car_contact(self, w)) contact_t[i] = now | 1;
+                    int near = contact_t[i] && now - contact_t[i] < 1500;
+                    if (!near && dx * dx + dy * dy + dz * dz < 4.0f && dot > 0.985f) {
+                        ((frame_set_rot_t)FN_SET_ROT)(f, g_vk_pose + 3); ((frame_set_pos_t)FN_SET_POS)(f, g_vk_pose); ((frame_update_t)vfn(f, 0x18))(f);
+                        nk++;
+                    } else np++;
+                    if (g_diag && now - lp > 10000 && nk + np) { lp = now; put("KINCAR: shown from the buffer "); putn(nk); put(" frames, physics shown "); putn(np); put(" (another car near / off)\r\n"); nk = np = 0; }
+                }
+            }
             return; }   /* 0.557: 4 states a second now */
         return;
     }
@@ -6034,7 +6124,8 @@ static trf_rc g_trs[TRF_MAX];
 typedef struct { u32 t; float v[7]; } tsb_snap;
 static tsb_snap g_tsb[TRF_MAX][TSB_N]; static u32 g_tsb_n[TRF_MAX], g_tsb_head[TRF_MAX];
 static int g_trf_off, g_trf_off_ok; static u32 g_trf_off_t, g_tsb_extra, g_tsb_hold;
-static void tsb_clear(u32 i) { g_tsb_n[i] = 0; g_tsb_head[i] = 0; }
+static sdl_t g_tsd[TRF_MAX];   /* 0.587: render delay per traffic slot */
+static void tsb_clear(u32 i) { g_tsb_n[i] = 0; g_tsb_head[i] = 0; g_tsd[i].last_t = 0; }
 static void tsb_push(u32 i, u32 t, const float *v) {
     if (g_tsb_n[i]) { tsb_snap *l = &g_tsb[i][(g_tsb_head[i] + TSB_N - 1) % TSB_N]; if ((int)(t - l->t) <= 0) return; }
     tsb_snap *s = &g_tsb[i][g_tsb_head[i]]; s->t = t; for (int k = 0; k < 7; k++) s->v[k] = v[k];
@@ -6043,19 +6134,22 @@ static void tsb_push(u32 i, u32 t, const float *v) {
 /* 1 = out written */
 static int tsb_sample(u32 i, u32 now, float *out) {
     u32 n = g_tsb_n[i]; if (!n || !g_trf_off_ok) return 0;
-    u32 rt = now - (u32)g_trf_off - TSB_DELAY;   /* render time on the host's clock */
+    /* render time on the host's clock; 0.587: the high-resolution clock, the adaptive delay (was TSB_DELAY) */
+    u32 hn = hrms(); float fr = g_hrf;
+    int under = (int)(hn - (u32)g_trf_off - (u32)g_tsd[i].d - g_tsb[i][(g_tsb_head[i] + TSB_N - 1) % TSB_N].t) > 0;
+    u32 rt = hn - (u32)g_trf_off - sdl_delay(&g_tsd[i], hn, under); (void)now;
     tsb_snap *o = &g_tsb[i][(g_tsb_head[i] + TSB_N - n) % TSB_N];   /* oldest */
     if (n == 1 || (int)(rt - o->t) <= 0) { for (int k = 0; k < 7; k++) out[k] = o->v[k]; return 1; }
     for (u32 j = 0; j + 1 < n; j++) {
         tsb_snap *a = &g_tsb[i][(g_tsb_head[i] + TSB_N - n + j) % TSB_N], *b = &g_tsb[i][(g_tsb_head[i] + TSB_N - n + j + 1) % TSB_N];
-        if ((int)(rt - b->t) <= 0) { float t = (float)(int)(rt - a->t) / (float)(int)(b->t - a->t); lerp7(a->v, b->v, t, out); return 1; }
+        if ((int)(rt - b->t) <= 0) { float t = ((float)(int)(rt - a->t) + fr) / (float)(int)(b->t - a->t); if (t > 1.0f) t = 1.0f; lerp7(a->v, b->v, t, out); return 1; }
     }
     /* past the newest: go on with its speed, at most 200 ms */
     tsb_snap *a = &g_tsb[i][(g_tsb_head[i] + TSB_N - 2) % TSB_N], *b = &g_tsb[i][(g_tsb_head[i] + TSB_N - 1) % TSB_N];
     int ahead = (int)(rt - b->t), span = (int)(b->t - a->t);
     if (ahead > 200) { ahead = 200; g_tsb_hold++; } else g_tsb_extra++;
     for (int k = 0; k < 7; k++) out[k] = b->v[k];
-    if (span > 0 && span < 500) { float f = (float)ahead / (float)span; for (int k = 0; k < 3; k++) out[k] = b->v[k] + (b->v[k] - a->v[k]) * f; }
+    if (span > 0 && span < 500) { float f = ((float)ahead + fr) / (float)span; for (int k = 0; k < 3; k++) out[k] = b->v[k] + (b->v[k] - a->v[k]) * f; }
     return 1;
 }
 static u32 g_trf_rx, g_trf_seq_rx, g_trf_on = 1, g_trf_m, g_trf_mission;
@@ -6729,7 +6823,7 @@ static void rbc_send(u32 now) {
         for (int q = 0; q < 3; q++) pk.p[q] = ((float *)(f + 0x40))[q];
         for (int q = 0; q < 4; q++) pk.q[q] = ((float *)(f + 0x9C))[q];
         if (pk.p[0] * pk.p[0] + pk.p[2] * pk.p[2] < 1.0f) pk.vis = 0; /* 0.140: unplaced pool car at 0,0 */
-        pk.t = now; for (int q = 0; q < 3; q++) { pk.v[q] = ((float *)(car + 0x2000))[q]; pk.w[q] = ((float *)(car + 0x490))[q]; }
+        pk.t = hrms(); for (int q = 0; q < 3; q++) { pk.v[q] = ((float *)(car + 0x2000))[q]; pk.w[q] = ((float *)(car + 0x490))[q]; }
         for (int q = 0; q < 7; q++) pk.ctl[q] = *(float *)(car + k_ctl_off[q]);   /* 0.581 */
         u32 sig = pk.vis * 7 + *(u32 *)&pk.p[0] * 3 + *(u32 *)&pk.p[2];
         if (pk.vis || sig != lastsig[k] || now - lastsnd[k] >= 1000) {   /* 0.438: every car at least once a second (was: one 50 ms slot in 2 s); 0.581: a shown one every time (33 ms) */
@@ -6769,7 +6863,8 @@ static void rbc_smooth(u32 now) {
         u32 car = g_rbm_car[i]; if (!okp(car, 0x2200) || rdf(car) != 0x00623618u) continue;
         u32 f = rdf(car + 0x68); if (!okp(f, 0x130) || !(rdf(f + 0xAC) & 1)) continue;
         float tq[7], tv[3], tw[3];
-        if (!rcb_sample(8 + i, now - (u32)g_bvo - 100, tq, tv, tw)) continue;
+        if (!rcb_sample(8 + i, rcb_rt(8 + i, g_bvo), tq, tv, tw)) continue;   /* 0.587 */
+        for (int k = 0; k < 3; k++) tq[k] = g_rcb_disp[k];   /* 0.589: the place on the curve */
         float *w = (float *)(f + 0x40), *q = (float *)(f + 0x9C), dx = w[0] - tq[0], dy = w[1] - tq[1], dz = w[2] - tq[2];
         float dot = q[0] * tq[3] + q[1] * tq[4] + q[2] * tq[5] + q[3] * tq[6]; if (dot < 0) dot = -dot;
         if (dx * dx + dy * dy + dz * dz < 0.0001f && dot > 0.99999f) continue;
@@ -6789,6 +6884,19 @@ static void rbc_smooth(u32 now) {
         if (dx * dx + dz * dz < 0.0004f) continue;
         rbc_place(car, p, g_rbs_q[i]);
     }
+}
+static int car_contact(u32 car, const float *p) {   /* 0.589: another car within 12 m (traffic copies, police, my own, AI cars) */
+    u32 list[64]; u32 n = 0;
+    for (int k = 0; k < 16 && n < 64; k++) if (g_trf_cars[k]) list[n++] = g_trf_cars[k];
+    for (int k = 0; k < 24 && n < 64; k++) if (g_rbm_h[k] && g_rbm_car[k]) list[n++] = g_rbm_car[k];
+    if (g_send_car && n < 64) list[n++] = g_send_car;
+    {   u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0, mc = me ? rdf(me + 0x98) : 0; if (mc && mc != car && n < 64) list[n++] = mc; }
+    for (u32 k = 0; k < n; k++) {
+        u32 c = list[k]; if (c == car || !okp(c, 0x80)) continue; u32 f = rdf(c + 0x68); if (!okp(f, 0x50)) continue;
+        float *w = (float *)(f + 0x40), dx = w[0] - p[0], dy = w[1] - p[1], dz = w[2] - p[2];
+        if (dx * dx + dy * dy + dz * dz < 144.0f) return 1;
+    }
+    return 0;
 }
 static int rbc_update_hook(u32 self, u32 dt, u32 now) {   /* 0.581 */
     if (g_role != 1) return 0;
@@ -6847,10 +6955,11 @@ static void rbc_recv(void *buf, int len) {
             if (g_rbs_t1[si] && nw - g_rbs_t1[si] < 400 && was) { for (int j = 0; j < 3; j++) g_rbs_p0[si][j] = g_rbs_p1[si][j]; g_rbs_t0[si] = g_rbs_t1[si]; } else g_rbs_t0[si] = 0;
             for (int j = 0; j < 3; j++) g_rbs_p1[si][j] = pk->p[j]; for (int j = 0; j < 4; j++) g_rbs_q[si][j] = pk->q[j]; g_rbs_t1[si] = nw | 1;
             /* 0.581: the sample into the car's buffer (8 + si), the host clock offset as for the peer's car */
-            int o = (int)(nw - pk->t);
-            if (!g_bvo_ok || o < g_bvo || o - g_bvo > 3000) { g_bvo = o; g_bvo_ok = 1; g_bvo_t = nw; }
-            else if (nw - g_bvo_t >= 200) { g_bvo += (int)((nw - g_bvo_t) / 200); g_bvo_t = nw; if (g_bvo > o) g_bvo = o; }
+            u32 hn = hrms(); int o = (int)(hn - pk->t);   /* 0.587 */
+            if (!g_bvo_ok || o < g_bvo || o - g_bvo > 3000) { g_bvo = o; g_bvo_ok = 1; g_bvo_t = hn; }
+            else if (hn - g_bvo_t >= 200) { g_bvo += (int)((hn - g_bvo_t) / 200); g_bvo_t = hn; if (g_bvo > o) g_bvo = o; }
             if (!g_rbs_rx[si] || nw - g_rbs_rx[si] > 600 || !was) rcb_clear(8 + si);
+            sdl_push(&g_rsd[8 + si], pk->t, o, g_bvo);
             g_rcb_push_st = pk->ctl; rcb_push(8 + si, pk->t, pk->p, pk->q, pk->v, pk->w); g_rcb_push_st = 0;
             g_rbs_rx[si] = nw | 1; }
     }
@@ -8921,7 +9030,7 @@ static void trf_send(u32 m, u32 now) {
     last = now;
     u32 n = rdf(m + 0x220), tab = rdf(m + 0x74);
     if (n > TRF_MAX || !okp(tab, n * 4)) return;
-    pkt_trf pk; pk.magic = TRF_MAGIC; pk.seq = ++seq; pk.epoch = g_epoch; pk.n = n; pk.t = now;
+    pkt_trf pk; pk.magic = TRF_MAGIC; pk.seq = ++seq; pk.epoch = g_epoch; pk.n = n; pk.t = hrms();   /* 0.587 */
     for (u32 i = 0; i < n; i++) {
         trf_slot *d = &pk.s[i]; d->on = 0; d->model = 0; d->rec = 0; d->cid = 0;
         u32 e = rdf(tab + i * 4);
@@ -8946,9 +9055,10 @@ static void trf_recv(void *buf, int len) {
     if (pk->epoch != g_host_epoch || pk->seq <= g_trf_seq_rx) return;
     g_trf_seq_rx = pk->seq; g_trf_rx = GetTickCount(); { extern u32 g_trf_rx_pub; g_trf_rx_pub = g_trf_rx; }
     u32 now = g_trf_rx;
-    {   int o = (int)(now - pk->t);   /* 0.553 */
-        if (!g_trf_off_ok || o < g_trf_off || o - g_trf_off > 3000) { g_trf_off = o; g_trf_off_ok = 1; g_trf_off_t = now; }
-        else if (now - g_trf_off_t >= 200) { g_trf_off += (int)((now - g_trf_off_t) / 200); g_trf_off_t = now; if (g_trf_off > o) g_trf_off = o; } }
+    u32 thn = hrms(); int tro = (int)(thn - pk->t);   /* 0.587: the high-resolution clock */
+    {   int o = tro;   /* 0.553 */
+        if (!g_trf_off_ok || o < g_trf_off || o - g_trf_off > 3000) { g_trf_off = o; g_trf_off_ok = 1; g_trf_off_t = thn; }
+        else if (thn - g_trf_off_t >= 200) { g_trf_off += (int)((thn - g_trf_off_t) / 200); g_trf_off_t = thn; if (g_trf_off > o) g_trf_off = o; } }
     for (u32 i = 0; i < pk->n; i++) {
         trf_rc *c = &g_trs[i]; trf_slot *d = &pk->s[i];
         u32 was = c->on && c->model == d->model;
@@ -8968,6 +9078,7 @@ static void trf_recv(void *buf, int len) {
             else { for (int k = 0; k < 7; k++) c->a[k] = v[k]; c->ta = pk->t - 50; tsb_clear(i); }   /* respawned elsewhere: jump */
         } else { for (int k = 0; k < 7; k++) c->a[k] = v[k]; c->ta = pk->t - 50; tsb_clear(i); }
         tsb_push(i, pk->t, v);   /* 0.553 */
+        sdl_push(&g_tsd[i], pk->t, tro, g_trf_off);   /* 0.587 */
         for (int k = 0; k < 7; k++) c->b[k] = v[k];
         for (int k = 0; k < 3; k++) c->dir[k] = d->d[k];
         c->tb = pk->t; c->rx = now;
@@ -12850,7 +12961,7 @@ static void car_tick(u32 mission, u32 me) {
             pkt_car c; c.magic = CAR_MAGIC; c.seq = ++seq; c.epoch = g_role == 0 ? g_epoch : g_host_epoch; c.hash = car_hash(car);
             for (int k = 0; k < 3; k++) c.pos[k] = ((float *)(f + 0x40))[k];
             for (int k = 0; k < 4; k++) c.rot[k] = ((float *)(f + 0x9C))[k];
-            c.t = now; c.flags = ride ? 1 : 0; c.cflags = rdf(car + 0x18C); c.incar = my_in; c.seat = rdf(me + 0xAC);
+            c.t = hrms(); c.flags = ride ? 1 : 0;   /* 0.587: the high-resolution clock */ c.cflags = rdf(car + 0x18C); c.incar = my_in; c.seat = rdf(me + 0xAC);
             for (int k = 0; k < 3; k++) { c.vel[k] = ((float *)(car + 0x2000))[k]; c.ang[k] = ((float *)(car + 0x490))[k]; }   /* 0.557 */
             for (int k = 0; k < 7; k++) c.ctl[k] = *(float *)(car + k_ctl_off[k]);   /* 0.570 */
             for (int k = 0; k < 8; k++) c.use[k] = rdf(car + k_use_off[k]);
@@ -13815,9 +13926,10 @@ static void car_recv(void *buf, int len) {
         if (now - lp > 10000) { lp = now; put("NETCAR: "); putn(n); put(" car packets in 10 s, biggest gap "); putn(gmax); put(" ms, gaps > 100 ms "); putn(g100); put(", late (older than one before) "); putn(old); put("\r\n"); n = gmax = g100 = old = 0; }
     }
     {   /* 0.558: the driver's clock (fastest arrival, +5 ms/s creep): the sample's real age, not its arrival */
-        int o = (int)(now - c->t);
-        if (!g_rvo_ok || o < g_rvo || o - g_rvo > 3000) { g_rvo = o; g_rvo_ok = 1; g_rvo_t = now; }
-        else if (now - g_rvo_t >= 200) { g_rvo += (int)((now - g_rvo_t) / 200); g_rvo_t = now; if (g_rvo > o) g_rvo = o; }
+        u32 hn = hrms(); int o = (int)(hn - c->t);   /* 0.587: the high-resolution clock */
+        if (!g_rvo_ok || o < g_rvo || o - g_rvo > 3000) { g_rvo = o; g_rvo_ok = 1; g_rvo_t = hn; }
+        else if (hn - g_rvo_t >= 200) { g_rvo += (int)((hn - g_rvo_t) / 200); g_rvo_t = hn; if (g_rvo > o) g_rvo = o; }
+        sdl_push(&g_rsd[slot], c->t, o, g_rvo);
     }
     if (!g_rc[slot].last_rx || now - g_rc[slot].last_rx > 600) { for (int k = 0; k < 7; k++) g_rc[slot].a[k] = v[k]; g_rc[slot].ta = now - 33; }
     else { u32 f = rdf(g_rc[slot].actor + 0x68); float cur[7]; for (int k = 0; k < 3; k++) cur[k] = ((float *)(f + 0x80))[k]; for (int k = 0; k < 4; k++) cur[3 + k] = ((float *)(f + 0x9C))[k]; for (int k = 0; k < 7; k++) g_rc[slot].a[k] = cur[k]; g_rc[slot].ta = g_rc[slot].tb; }
@@ -15545,7 +15657,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    put("coop_probe 0.586 pid="); putn(GetCurrentProcessId());
+    hrms(); put("coop_probe 0.589 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);
