@@ -6,6 +6,15 @@ Dates come from NOTES.md where it gives them, otherwise from the file dates of t
 
 ---
 
+## 0.587 – 0.593: buffers, redundancy, ping / loss, link loss (2026-11-27, backups 0.586, 0.587, 0.589, 0.591)
+- **0.587** Buffers from 0.586 measured against 0.574 (rider, clumsy lag): move jerk 0.66 -> 0.31 cm, big steps 2.3 -> 1.3 %, jumps at loads 21.6 -> 0.6 cm.
+- **0.588** Cubic Hermite places (peer car, police) and Catmull-Rom NPC roots: worse (sample speeds don't match the motion) -> reverted to 0.587.
+- **0.589 – 0.590** Peer car frame written to the buffered pose when no car is within 12 m; 0.590 slides between physics and buffer over 0.3 s. Cancelled by the owner -> back on 0.587 (0.589 kept in backup_0.589).
+- **0.591** **Puppet buffered:** pkt_pos / pkt_bones carry the sender time; 8 places / turns and 8 bone sets, adaptive delays, shown between two real samples (lerp + <= 150 ms extrapolation).
+- **0.592** **Packet redundancy** (pkt_car / pkt_rbc / pkt_act / pkt_pos carry the sample before; bones not repeated). **Ping / loss** (PNG1 10x/s from the lobby thread). **Link loss** after 10 s silence in a game (packets dropped, peer cleared, message). Crash log keeps all lines while a report is written; release log capped at 2 MB.
+- **0.593** Ping / loss at the bottom right ("123 ms   loss 4%", green when good).
+- install/scripts/coop_probe.asi = 0.593.
+
 ## 0.550 – 0.586: online play, network smoothing, taxi skip (2026-11-26 – 2026-11-27, backups 0.549 – 0.585)
 - **Owner's result:** online play over the internet works; small momentary sync glitches depending on the connection.
 - **0.550 – 0.553** Traffic: client copy replaced when the host slot gets another car (old damage stayed); state record check; client traffic copies take no damage from their own physics; **traffic jitter buffer** (10 snapshots per slot on the host clock, shown 100 ms back).
