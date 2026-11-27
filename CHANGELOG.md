@@ -6,6 +6,20 @@ Dates come from NOTES.md where it gives them, otherwise from the file dates of t
 
 ---
 
+## 0.550 – 0.586: online play, network smoothing, taxi skip (2026-11-26 – 2026-11-27, backups 0.549 – 0.585)
+- **Owner's result:** online play over the internet works; small momentary sync glitches depending on the connection.
+- **0.550 – 0.553** Traffic: client copy replaced when the host slot gets another car (old damage stayed); state record check; client traffic copies take no damage from their own physics; **traffic jitter buffer** (10 snapshots per slot on the host clock, shown 100 ms back).
+- **0.554 – 0.556** Peer-car smoothing tries (lerp, buffer while riding) reverted; VELDIAG: car+0x2000 world speed, +0x490 turn speed, +0x60C |speed|.
+- **0.557 – 0.563** **Peer car, SA:COOP style:** pkt_car + vel / ang; receiver drives the copy by speed (target from a 10-sample buffer 100 ms back, speed = vel + 4 x error, yaw-only correction); full state 4x/s, loaded at most 1x/s while moving; RIDE crash-damage guard.
+- **0.564 – 0.565** LOADJERK / LOADDIFF: ~1.5 m jump after each full-state load; car_state_load keeps car+0x200..0x4A0 and +0xD80..0xDE0 across the load (pit gone on straights).
+- **0.566 – 0.570** Steering: KEYDIAG found the controls (steer input +0x694, angle +0x698, gas +0x414 / +0x42C / +0x5B0, brake +0x43C, handbrake +0x428); pkt_car ctl[7] written to the copy before and after its Update. Client: car impact hits (type 8) refused, forwarded non-car hits count as shots.
+- **0.571 – 0.574** SPIKE / NETCAR diagnostics (clumsy lag test); no per-frame rotation write, yaw-only turn-speed correction (12 x dy, cap 4 rad/s): *~80 % better (owner)*; 0.573 (sim rotation restore) reverted.
+- **0.575 – 0.580** **Taxi /skip1../skip5** (host chat): host + taxi put at fixed spots near each drop-off (CIL1..CIL5); F10 in cars in the taxi mission; taxi end with the client driving its own car; mise02-ulicka keeps the enemies' own aim; every cutscene 10 s no-skip.
+- **0.581 – 0.582** Police cars (RBC) on the peer-car pipeline: host sends every 33 ms with speed / turn / controls; client places them every tick from rcb buffers 8..31.
+- **0.583 – 0.585** Team-down Retry made two epochs (double load) fixed; "Mission failed" menu of the mission update (fall in mise08-kostel) handled like a death; Retry epoch on a > 3 m jump.
+- **0.586** NPC stream (ACT) buffered: 6 snapshots per NPC on the sender clock, shown 100 ms back.
+- **install/** (was kurulum/): release package updated to 0.586; Patcher recommendation removed.
+
 ## 0.514 – 0.549: all missions fixed, release cleanup, UPnP (2026-11-26, backups 0.533, 0.541, 0.545)
 - **Owner's result:** all missions tested and fixed. Next: internet test with a second PC, then release.
 - **0.514 – 0.516** Motel intro lock armed by its file "record04d.rep" (*confirmed*); **mission timer HUD sync** (TMR1: HUD +0x40A4 bit 8, time block +0x4158..+0x4170).

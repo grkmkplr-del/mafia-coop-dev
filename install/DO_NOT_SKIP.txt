@@ -1,10 +1,10 @@
 MAFIA CO-OP MOD - INSTALLATION
 ==============================
 
-Mod version: coop_probe 0.549
+Mod version: coop_probe 0.586
 
 REQUIREMENTS
-- Mafia: The City of Lost Heaven, version 1.2.
+- Mafia: The City of Lost Heaven, version 1.2 (Steam version or any 1.2 version)
 - Both players must use the same mod version.
 
 INSTALLATION
@@ -17,20 +17,13 @@ INSTALLATION
    do not need to replace it: if it is an ASI loader too, coop_probe.asi
    is loaded anyway.
 
-RECOMMENDED MODS (STRONGLY RECOMMENDED)
-These two mods are not part of this mod and are not included here.
-Download them from their own pages. The co-op mod was tested with both
-installed, and we strongly recommend installing both for the quality
+RECOMMENDED MOD (STRONGLY RECOMMENDED)
+This mod is not part of the co-op mod and is not included here.
+Download it from its own page. The co-op mod was tested with it
+installed, and we strongly recommend installing it for the quality
 of the game.
 
-1. Patcher (ASI)
-   https://www.nexusmods.com/mafia/mods/88
-   - Install it into the game's "scripts" folder
-     (Mafia\scripts\Patcher.asi and Mafia\scripts\Patcher.cfg).
-   - Strongly recommended against bugs: it contains important fixes
-     and settings for the game.
-
-2. Mafia Widescreen Fix / Draw Distance / FPS
+Mafia Widescreen Fix / Draw Distance / FPS
    https://www.nexusmods.com/mafia/mods/2
    - Strongly recommended to play at 1080p without problems.
    - In its config file (Mafia.WidescreenFix.ini) set:

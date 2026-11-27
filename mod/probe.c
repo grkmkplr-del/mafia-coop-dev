@@ -193,7 +193,7 @@ static u32 g_blocked_base, g_blocked_enemy, g_eff_lines, g_mission_t, g_gate_mis
 #define DOG_MAGIC 0x3147444Du /* "MDG1": host -> client, a dog (type 21) like an NPC (0.270) */
 #define DOGHIT_MAGIC 0x3148444Du /* "MDH1": client -> host, damage the client did to a dog (0.270) */
 typedef struct { u32 h; float b[7]; } act_bone;
-typedef struct { u32 magic, seq, namehash, nb; char sector[32]; char name[32]; float pos[3], rot[4]; float energy; u32 vis; act_bone bones[ACT_BONES]; } pkt_act;   /* vis: frame shown (0.136) */
+typedef struct { u32 magic, seq, namehash, nb; char sector[32]; char name[32]; float pos[3], rot[4]; float energy; u32 vis; u32 t; act_bone bones[ACT_BONES]; } pkt_act;   /* 0.586: + t = the host's clock */   /* vis: frame shown (0.136) */
 static int g_npc_on = 1, g_npc_ms = 33, g_npc_radius = 60, g_npc_budget = 40, g_npc_freeze = 1, g_npc_far = 250, g_npc_far_ms = 300;
 static u32 g_npc_far_last;
 static u32 g_upd_skipped, g_upd_called;
@@ -432,6 +432,7 @@ static void ej_arm(u32 sc, const char *why);   /* 0.439 */
 static void ej_tick(u32 me, u32 now);
 static void host_retry_key(u32 now, u32 m, u32 me);   /* 0.237 */
 static void bar_tp_key(u32 now, u32 m, u32 me);   /* 0.245 */
+static void taxi_tick(u32 now, u32 m, u32 me);   /* 0.575 */
 static void cs_follow_tp(u32 now, u32 me);   /* 0.250 */
 static void host_tp_key(u32 now, u32 m, u32 me);   /* 0.253 */
 static void help_key(u32 now);   /* 0.324 */
@@ -464,7 +465,8 @@ static void trm_recv(void *buf, int len);
 static int aic_fed(u32 car);
 #define CARS_MAGIC 0x3256434Du /* "MCV2": the driven car's full state, the game's own save of it (vtbl+0x5C) */
 #define CAR_MAGIC 0x3156434Du /* "MCV1": the car my Tommy drives: name hash, world pos, rotation */
-typedef struct { u32 magic, seq, epoch, hash; float pos[3], rot[4]; u32 t, flags; float loc[3]; u32 cflags; u32 use[8]; u32 incar, seat; } pkt_car;   /* incar: ms I have been in this car */ /* flags 1 = I ride, the peer drives; loc = my Tommy in the car's axes */
+typedef struct { u32 magic, seq, epoch, hash; float pos[3], rot[4]; u32 t, flags; float loc[3]; u32 cflags; u32 use[8]; u32 incar, seat; float vel[3], ang[3]; float ctl[7]; } pkt_car;   /* 0.566: + steering; 0.570: the controls, at k_ctl_off (KEYDIAG) */
+static const u16 k_ctl_off[7] = { 0x694, 0x698, 0x414, 0x42C, 0x5B0, 0x43C, 0x428 };   /* steer input, steer angle, gas x3, brake, handbrake */   /* 0.557: + world speed (car+0x2000, m/s) and turn speed (car+0x490, rad/s) */   /* incar: ms I have been in this car */ /* flags 1 = I ride, the peer drives; loc = my Tommy in the car's axes */
 static void door_recv(void *buf, int len);
 static void fire_recv(void *buf, int len);   /* 0.350 */
 #define CMN_MAGIC 0x314E4D43u /* "CMN1" 0.308: host -> client, CHANGE_MISSION target (name, placement) */
@@ -552,6 +554,8 @@ static u32 g_eq_head, g_eq_tail;
 #define REG 4096
 static u32 g_reg_ptr[REG], g_reg_hash[REG], g_reg_count[REG], g_reg_n;
 static float x87_sqrt(float x) { __asm__("fsqrt" : "+t"(x)); return x; }
+static float x87_sin(float x) { __asm__("fsin" : "+t"(x)); return x; }   /* 0.558 */
+static float x87_cos(float x) { __asm__("fcos" : "+t"(x)); return x; }
 static int x87_int(float x) { int r; __asm__("fistpl %0" : "=m"(r) : "t"(x) : "st"); return r; }
 /* truncate toward zero like the game's __ftol (fistp rounds to nearest: the HUD showed 88 where the host showed 87) */
 static int x87_trunc(float x) { int r = x87_int(x); if (x >= 0.0f ? (float)r > x : (float)r < x) r += x >= 0.0f ? -1 : 1; return r; }
@@ -717,7 +721,8 @@ static void tick(void) {
                unset until the request is consumed (mission+0x48 back from 3) and at least 1.5 s passed, or 20 s at most */
             u32 req = m ? rd(m + 0x48) : 3;
             if ((req != 3 && now - g_reload_t > 1500) || now - g_reload_t > 20000) {
-                put("restart: load done after "); putn(now - g_reload_t); put(" ms (mission+0x48="); putn(req); put(")\r\n");
+                put("restart: load done after "); putn(now - g_reload_t); put(" ms (mission+0x48="); putn(req); put(")");
+                { float *pp = player_pos(); if (pp) { put(" at "); putf(pp[0]); put(" "); putf(pp[1]); put(" "); putf(pp[2]); } } put("\r\n");
                 client_lift_dark();
                 g_reload_t = 0; g_reload_done_t = now | 1;   /* 0.393 */
             } else p = 0;
@@ -820,6 +825,7 @@ static void tick(void) {
         rbc_smooth(now);   /* 0.407 */
         if (m && p && g_role == 0) host_retry_key(now, m, p);   /* 0.237 */
         if (m && p && g_role >= 0) bar_tp_key(now, m, p);   /* 0.245 */
+        if (m && p && g_role >= 0) taxi_tick(now, m, p);   /* 0.575 */
         if (m && p) cs_follow_tp(now, p);   /* 0.250 */
         if (m && p && g_role >= 0) host_tp_key(now, m, p);   /* 0.253 (0.254: host too, to the client) */
         if (m && p && g_role >= 0) help_key(now);   /* 0.324 */
@@ -1132,6 +1138,7 @@ void __cdecl on_base(u8 *script, u32 *instr) {
     if (op == 164 && g_role == 0 && !g_replaying && instr[1] && !IsBadReadPtr((void *)instr[1], 4)) {   /* 0.517: MISSION_OBJECTIVES */
         u32 v = *(u32 *)instr[1]; const char *on = script_owner_name(script);
         { static u32 nl; if (nl++ < 40) { put("OBJ: mission_objectives "); putn(v); put(" from \""); putsafe(on, 24); put("\"\r\n"); } }
+        if (v >= 2960005 && v <= 2960009) { extern u32 g_taxi_fare, g_taxi_fare_t; g_taxi_fare = v - 2960004; g_taxi_fare_t = GetTickCount() | 1; }   /* 0.575: mise02a-taxi fare N */
         if (v == 5960005 && on && !IsBadReadPtr(on, 9) && lstrcmpiA(on, "HlidacBob") == 0 && !g_dup_pend_t) { g_dup_pend_t = GetTickCount() | 1; put("DUP: mise05 \"return to the bar\": a copy of \"chevrolet\" behind the race car\r\n"); }
     }
     if (op == 74 && g_role == 1 && !g_replaying) {   /* 0.531: SETEVENT */
@@ -1274,7 +1281,11 @@ void __cdecl on_base(u8 *script, u32 *instr) {
     if (op == 44 || op == 45) { const char *fo = script_owner_name(script); g_cs_follow_ok = g_role == 0 && fo && !IsBadReadPtr(fo, 11) && (lstrcmpiA(fo, "det trezor") == 0
         /* 0.536 (user): mise15-mesto "load posledni cast" / "...cast2" (the garage door at the bar -> record15g): autosave
            5375 right before it; after a Retry the client's copy waited for the door use, the host for the client */
-        || lstrcmpiA(fo, "load posledni cast") == 0 || lstrcmpiA(fo, "load posledni cast2") == 0); }   /* 0.523 */
+        || lstrcmpiA(fo, "load posledni cast") == 0 || lstrcmpiA(fo, "load posledni cast2") == 0);   /* 0.523 */
+        /* 0.584 (user: mise08-kostel, the host died, Retry: its script went straight into a cutscene, the client's copy
+           never did, the host waited in the black): a cutscene in the first 30 s after a Retry: the client follows mine */
+        if (g_role == 0 && !g_cs_follow_ok && g_epoch_retry && g_scene_t && (int)(GetTickCount() - g_scene_t) < 30000) {
+            g_cs_follow_ok = 1; static u32 nl; if (nl++ < 20) { put("CUTSCENE: \""); putsafe(fo, 31); put("\" right after a Retry: the client follows my script\r\n"); } } }
     if ((op == 44 || op == 45) && !g_replaying && cs_hold(op)) { *(u8 *)(script + 0x64) = 0; tick(); g_gate_now = 1; return; }   /* 0.155: RECLOAD / RECLOADFULL waits for the other player */
     /* 0.197: CHANGE_MISSION (52, e.g. the garage exit -> the city) runs on the host only once both players are together */
     /* 0.306: the race's own scene exit (xvlajka2 -> mise06-oslava) does not wait for both: host authority in the race */
@@ -2654,6 +2665,14 @@ static pkt_act g_apkt;
 typedef struct { u32 namehash, actor, frame, nb; u32 bone[ACT_BONES], bh[ACT_BONES]; u32 last_rx;
                  u32 ta, tb, snaps; float a[7], b[7]; float ba[ACT_BONES][7], bb[ACT_BONES][7]; u32 bmap[ACT_BONES]; u32 dead, wtry, wlog, outt; } npc_slot;
 static npc_slot g_nc[NPC_CACHE];
+/* 0.586 (user: the enemies stutter on the client with lag): a buffer of the host's snapshots per cached NPC, stamped
+   with the host's clock; shown ~100 ms back on that clock, between two real snapshots (as the traffic / the peer's car)
+   instead of from the last two arrivals (late / bunched packets: froze, then rushed). Far ones (sent ~3x a second) are
+   shown their own interval back. */
+#define NB_N 6
+typedef struct { u32 t; float p[7]; float b[ACT_BONES][7]; } nb_snap;
+static nb_snap g_nb[NPC_CACHE][NB_N]; static u32 g_nb_n[NPC_CACHE], g_nb_h[NPC_CACHE], g_nb_key[NPC_CACHE], g_nb_iv[NPC_CACHE];
+static int g_nvo, g_nvo_ok; static u32 g_nvo_t;
 static u32 g_nc_n, g_nc_built, g_nc_mission;
 static void npc_cache_build(u32 now, u32 mission, u32 player) {
     u32 acts[512], n = npc_list(mission, acts, 512);
@@ -2751,6 +2770,7 @@ static void npc_send(u32 now, u32 mission, u32 player) {
         for (int k = 0; k < 3; k++) g_apkt.pos[k] = lp[k];
         for (int k = 0; k < 4; k++) g_apkt.rot[k] = lq[k];
         g_apkt.energy = *(float *)(acts[i] + 0x644);
+        g_apkt.t = now;   /* 0.586 */
         if (g_apkt.energy <= 0.0f) {   /* 0.195 diagnostic: dead NPCs keep streaming? */
             static u32 dh[32], dn; u32 h = g_apkt.namehash, k = 0; for (; k < dn && dh[k] != h; k++) ;
             if (k == dn && dn < 32) { dh[dn++] = h; put("NPC tx: \""); putsafe(g_apkt.name, 24); put("\" is dead, still streaming it\r\n"); }
@@ -2895,7 +2915,7 @@ static void npc_recv(void *buf, int len) {
     if (a->sector[0] && lstrcmpiA(frame_name(rdf(f + 0x120)), a->sector) != 0) {
         u32 scene = g ? rdf(g + 0x10) : 0;
         u32 sec = scene ? ((u32(WINAPI *)(u32, const char *, u32))vfn(scene, 0x58))(scene, a->sector, 0x4FFFF) : 0;
-        if (sec) { ((frame_link_t)vfn(f, 0x2C))(f, sec, 0); g_npc_relinks++; }
+        if (sec) { ((frame_link_t)vfn(f, 0x2C))(f, sec, 0); g_npc_relinks++; g_nb_n[c - g_nc] = 0; }   /* 0.586: local places of another sector: buffer anew */
     }
     /* keep the previous and the latest snapshot; npc_apply_all() interpolates between them */
     for (int k = 0; k < 7; k++) c->a[k] = c->b[k];
@@ -2908,6 +2928,24 @@ static void npc_recv(void *buf, int len) {
             if (c->bh[j2] == a->bones[i2].h) { c->bmap[j2] = i2; for (int k = 0; k < 7; k++) c->bb[j2][k] = a->bones[i2].b[k]; break; }
     }
     c->ta = c->tb; c->tb = now; c->snaps++;
+    {   /* 0.586: into the buffer */
+        u32 si = (u32)(c - g_nc);
+        if (si < NPC_CACHE) {
+            if (g_nb_key[si] != c->namehash) { g_nb_key[si] = c->namehash; g_nb_n[si] = 0; g_nb_iv[si] = 0; }
+            int o = (int)(now - a->t);
+            if (!g_nvo_ok || o < g_nvo || o - g_nvo > 3000) { g_nvo = o; g_nvo_ok = 1; g_nvo_t = now; }
+            else if (now - g_nvo_t >= 200) { g_nvo += (int)((now - g_nvo_t) / 200); g_nvo_t = now; if (g_nvo > o) g_nvo = o; }
+            u32 n = g_nb_n[si]; nb_snap *l = n ? &g_nb[si][(g_nb_h[si] + NB_N - 1) % NB_N] : 0;
+            if (l && (int)(a->t - l->t) > 2000) { g_nb_n[si] = 0; n = 0; l = 0; }
+            if (!l || (int)(a->t - l->t) > 0) {
+                if (l) { u32 gp = a->t - l->t; g_nb_iv[si] = g_nb_iv[si] ? (g_nb_iv[si] * 3 + gp) / 4 : gp; }
+                nb_snap *s2 = &g_nb[si][g_nb_h[si]]; s2->t = a->t;
+                for (int k = 0; k < 7; k++) s2->p[k] = c->b[k];
+                for (u32 j2 = 0; j2 < c->nb && j2 < ACT_BONES; j2++) for (int k = 0; k < 7; k++) s2->b[j2][k] = c->bb[j2][k];
+                g_nb_h[si] = (g_nb_h[si] + 1) % NB_N; if (g_nb_n[si] < NB_N) g_nb_n[si]++;
+            }
+        }
+    }
     if (a->energy <= 0.0f && !c->dead && *(float *)(c->actor + 0x644) <= 0.0f) c->dead = 1;
     if (a->energy <= 0.0f && !c->dead) {
         /* The host's copy died. Kill ours the game's own way (lethal hit through the original Hit), so it plays the death,
@@ -3156,6 +3194,73 @@ static int tp_me(u32 me, const float *tgt, const char *tag) {
     put(tag); put(obj == car ? ": moved with my car to " : ": moved on foot to "); putf(tgt[0]); put(" "); putf(tgt[1]); put(" "); putf(tgt[2]); put("\r\n");
     return 1;
 }
+/* 0.575 (user): mise02a-taxi (the five fares): the host may type /skipN in the chat to be put, with the taxi, about 12 m
+   short of fare N's drop-off (the detector "CILN": SalMan CIL1, Bookmaker CIL2, Sarah CIL3, Guard CIL4, Delnik CIL5 -
+   the last is the park), then parks there by hand (the detector's radius is 10 m / 7 m). Host only, this mission only,
+   and only for the fare being driven now (the objective 2960004+N, shown when fare N got in). A hint in the HUD lines
+   when each fare starts, for about 10 s. */
+u32 g_taxi_fare, g_taxi_fare_t; static int g_taxi_on;   /* 0.578: in the taxi mission (both sides) */
+static volatile u32 g_taxi_req;
+static void chat_add(const char *a, const char *b, u32 col);
+static u32 find_frame_named(const char *nm);
+static void taxi_tick(u32 now, u32 m, u32 me) {
+    static u32 ksc, kep, hint_n, hint_t, hint_sent, chk_t; static int on;
+    u32 ep = g_role == 1 ? g_host_epoch : g_epoch;
+    if (g_scene_t != ksc || ep != kep) { ksc = g_scene_t; kep = ep; g_taxi_fare = 0; hint_n = 0; hint_sent = 0; on = -1; chk_t = 0; }
+    u32 req = g_taxi_req; g_taxi_req = 0;
+    g_taxi_on = on > 0;
+    /* 0.576 (user: "/skip works only in the taxi mission" in it, no hint): mise02a-taxi has no "load ..." object, so
+       mission_is() is always 0 there. It is the taxi mission when its fare objective came (2960005..9) or its frames
+       "CIL1" and "Taxikar" exist; rechecked every 3 s until it is (the scene may still be loading). */
+    if (g_taxi_fare) on = 1;
+    else if (on < 0 || (!on && (req || now - chk_t > 3000))) { chk_t = now; on = (okp(find_frame_named("CIL1"), 0x50) && okp(find_frame_named("Taxikar"), 0x50)) ? 1 : 0; }
+    if (req) {
+        if (!on) { chat_add("", "/skip works only in the taxi mission.", 0xFFFF8080u); return; }
+        if (g_role != 0) { chat_add("", "Only the host can use /skip.", 0xFFFF8080u); return; }
+        if (!g_taxi_fare) {   /* 0.576: no objective seen (a save loaded mid-mission): the fare sitting in my taxi */
+            u32 cr = rdf(me + 0x98), b = cr ? rdf(cr + 0x21CC) : 0, e = cr ? rdf(cr + 0x21D0) : 0;
+            static const char *fn[5] = { "SalMan", "Bookmaker", "Sarah", "Guard", "Delnik" };
+            for (u32 k = 0; b && e > b && k < (e - b) / 0xA0 && k < 6 && !g_taxi_fare; k++) {
+                u32 h = rdf(b + k * 0xA0 + 0x10); if (!okp(h, 0x100)) continue; u32 hf = rdf(h + 0x68); if (!okp(hf, 0x104)) continue;
+                const char *hn = frame_name(hf); if (!hn || IsBadReadPtr(hn, 4)) continue;
+                for (int q = 0; q < 5; q++) if (lstrcmpiA(hn, fn[q]) == 0) { g_taxi_fare = (u32)q + 1; break; }
+            }
+            if (g_taxi_fare) { put("TAXI: fare "); putn(g_taxi_fare); put(" found in my taxi\r\n"); }
+        }
+        if (!g_taxi_fare) { chat_add("", "Pick up the first fare first.", 0xFFFF8080u); return; }
+        if (req != g_taxi_fare) { char t[16]; const char *a0 = "Now: /skip"; int j = 0; for (; a0[j]; j++) t[j] = a0[j]; t[j++] = (char)('0' + g_taxi_fare); t[j] = 0; chat_add("", t, 0xFFFF8080u); return; }
+        if (g_reload_t || g_dark || cs_playing()) { chat_add("", "Not now.", 0xFFFF8080u); return; }
+        u32 car = rdf(me + 0x98);
+        if (!car || !okp(car, 0x2200) || rdf(car + 0x10) != 4 || rdf(me + 0xAC) != 0) { chat_add("", "Drive the taxi to use /skip.", 0xFFFF8080u); return; }
+        char nm[8]; nm[0] = 'C'; nm[1] = 'I'; nm[2] = 'L'; nm[3] = (char)('0' + req); nm[4] = 0;
+        u32 f = find_frame_named(nm);
+        if (!okp(f, 0x50)) { chat_add("", "/skip: the drop-off was not found.", 0xFFFF8080u); put("TAXI: frame "); put(nm); put(" not found\r\n"); return; }
+        float *c = (float *)(f + 0x40), *cw = (float *)(rdf(car + 0x68) + 0x40);
+        float dx = cw[0] - c[0], dz = cw[2] - c[2], d = x87_sqrt(dx * dx + dz * dz);
+        if (d < 0.5f) { dx = 1.0f; dz = 0.0f; d = 1.0f; }
+        float tgt[3] = { c[0] + dx / d * 12.0f, c[1] + 0.5f, c[2] + dz / d * 12.0f };
+        /* 0.577 (user: /skip1 put the taxi on the pavement): spots picked on the road by hand (the client's car stood
+           there, its turn as well), used instead of the 12 m rule */
+        /* 0.578 (user: /skip4 starts inside a building, 10 m further on): fare 4 = the 12 m spot moved 10 m on towards
+           CIL4 (328.35, 225.36 -> 337.96, 228.13); its turn as the car comes */
+        static const float spot[5][7] = { { -392.71f, 11.95f, -359.55f, 0.9982f, 0.0f, 0.0600f, 0.0f }, { 0 }, { 0 }, { 337.96f, -2.07f, 228.13f, 0, 0, 0, 0 },
+            { -2111.60f, -5.80f, -30.10f, 0.5140f, 0.0f, 0.8578f, 0.0f } };   /* 0.580 (user): fare 5 = where the taxi stood at "I need a coffee break" */
+        if (spot[req - 1][0] != 0.0f) for (int k = 0; k < 3; k++) tgt[k] = spot[req - 1][k];
+        if (spot[req - 1][3] != 0.0f) { u32 cf = rdf(car + 0x68); if (okp(cf, 0x130)) ((frame_set_rot_t)FN_SET_ROT)(cf, &spot[req - 1][3]); }
+        if (tp_me(me, tgt, "TAXI: /skip")) {
+            for (int k = 0; k < 3; k++) { ((float *)(car + 0x2000))[k] = 0; ((float *)(car + 0x490))[k] = 0; }
+            put("TAXI: /skip"); putn(req); put(" -> 12 m short of "); put(nm); put(" ("); putf(c[0]); put(" "); putf(c[1]); put(" "); putf(c[2]); put(")\r\n");
+        }
+        return;
+    }
+    if (!on || g_role != 0) return;
+    if (g_taxi_fare && g_taxi_fare != hint_n) { hint_n = g_taxi_fare; hint_t = now | 1; hint_sent = 0; }
+    if (hint_n && hint_sent < 4 && now - hint_t >= hint_sent * 3000u && !g_dark && !g_reload_t && !cs_playing()) {
+        char t[96]; const char *a = hint_n == 1 ? "To skip the drive with this fare, type /skip1 in the chat to tp there." : "To drop off fare #, type /skip# in the chat to tp there.";
+        int j = 0; for (; a[j] && j < 95; j++) t[j] = a[j] == '#' ? (char)('0' + hint_n) : a[j]; t[j] = 0;
+        hud_text(t); hint_sent++;
+    }
+}
 static void bar_tp_key(u32 now, u32 m, u32 me) {
     static int was; static u32 last;
     int fg = g_game_hwnd && GetForegroundWindow() == g_game_hwnd && !chat_busy();
@@ -3195,6 +3300,13 @@ static void host_tp_key(u32 now, u32 m, u32 me) {
     int cpw = checkpoint_wait(now);
     /* 0.421 (user): mise15-mesto (Sergio chase to the port): F10 also in a car at the checkpoint (two games, one driver
        each): the car goes 8 m behind the host */
+    /* 0.578 (user): the taxi mission: the client's F10 also in its car (checkpoint wait or not): 8 m behind the host */
+    if (rdf(me + 0x98) && g_role == 1 && g_taxi_on) {
+        float bx = g_hdir_ok ? -g_hdir[0] : 1.0f, bz = g_hdir_ok ? -g_hdir[1] : 0.0f;
+        float tgt[3] = { g_rpos[0] + bx * 8.0f, g_rpos[1] + 1.0f, g_rpos[2] + bz * 8.0f };
+        if (tp_me(me, tgt, "HOSTTP: F10 in my car -> behind the other player (taxi mission)")) { u32 cr = rdf(me + 0x98); if (okp(cr, 0x2200)) for (int k = 0; k < 3; k++) { ((float *)(cr + 0x2000))[k] = 0; ((float *)(cr + 0x490))[k] = 0; } }
+        return;
+    }
     if (cpw && rdf(me + 0x98) && chase_part()) {
         float bx = g_hdir_ok ? -g_hdir[0] : 1.0f, bz = g_hdir_ok ? -g_hdir[1] : 0.0f;
         float tgt[3] = { g_rpos[0] + bx * 8.0f, g_rpos[1] + 1.0f, g_rpos[2] + bz * 8.0f };
@@ -3271,11 +3383,23 @@ static void status_tick(u32 now, u32 player) {
             g_scene_t = now ? now : 1;   /* 0.181: the player pointer often stays: count the Retry as a new scene */
         }
     }
+    static float rp_last[3]; static u32 rp_pend, rp_jump;
+    if (!g_retry_pending) rp_pend = 0;
     if (player && g_retry_pending) {
         u32 f = rdf(player + 0x68); float *w = f ? (float *)(f + 0x40) : 0;
         float dx = w ? w[0] - g_retry_pos[0] : 0, dz = w ? w[2] - g_retry_pos[2] : 0;
-        if (dx * dx + dz * dz > 400.0f || now - g_retry_pending > 8000) {
-            g_retry_pending = 0; g_epoch++; g_epoch_retry = 1; put("epoch: host mission start #"); putn(g_epoch); put(" (retry)\r\n"); g_last_status = 0;
+        /* 0.585 (user: the client waited 5-7 s in the black after the host's Retry): mise08-kostel respawns 7-17 m from
+           where I died, so only the 8 s rule fired. Now also: a jump of more than 3 m between two ticks (the reload put
+           me at the start) -> 0.5 s later */
+        if (rp_pend != g_retry_pending) { rp_pend = g_retry_pending; rp_jump = 0; if (w) for (int k = 0; k < 3; k++) rp_last[k] = w[k]; }
+        else if (w) {
+            float jx = w[0] - rp_last[0], jy = w[1] - rp_last[1], jz = w[2] - rp_last[2];
+            if (!rp_jump && jx * jx + jy * jy + jz * jz > 9.0f) { rp_jump = now | 1; put("epoch: Retry: I was put at the start (a jump of "); putf(x87_sqrt(jx * jx + jy * jy + jz * jz)); put(" m)\r\n"); }
+            for (int k = 0; k < 3; k++) rp_last[k] = w[k];
+        }
+        if (dx * dx + dz * dz > 400.0f || (int)(now - g_retry_pending) > 8000 || (rp_jump && (int)(now - rp_jump) >= 500)) {   /* 0.583: signed (a stale "now" after the modal menu read as 4 billion ms: the epoch moved at once, then again after the reload) */
+            g_retry_pending = 0; g_epoch++; g_epoch_retry = 1; put("epoch: host mission start #"); putn(g_epoch); put(" (retry)");
+            if (w) { put(" at "); putf(w[0]); put(" "); putf(w[1]); put(" "); putf(w[2]); } put("\r\n"); g_last_status = 0;
             g_scene_t = now ? now : 1;
         }
     }
@@ -3382,6 +3506,29 @@ static void npc_apply_all(u32 now) {
         if (c->snaps > 1 && c->tb > c->ta) { t = (float)(now - c->tb) / (float)(c->tb - c->ta); if (t > 1.0f) t = 1.0f; if (t < 0.0f) t = 0.0f; }
         float v[7];
         lerp7(c->a, c->b, t, v);
+        /* 0.586: from the buffer, on the host's clock */
+        nb_snap *ba = 0, *bb = 0; float bt = 0;
+        {   u32 si = (u32)(c - g_nc), n = si < NPC_CACHE && g_nb_key[si] == c->namehash ? g_nb_n[si] : 0;
+            if (n && g_nvo_ok) {
+                u32 dl = g_nb_iv[si] > 120 ? g_nb_iv[si] + 60 : 100; if (dl > 500) dl = 500;
+                u32 rt = now - (u32)g_nvo - dl;
+                #define NB_AT(j) (&g_nb[si][(g_nb_h[si] + NB_N - n + (j)) % NB_N])
+                nb_snap *o0 = NB_AT(0), *nw = NB_AT(n - 1);
+                if ((int)(rt - o0->t) <= 0) { ba = bb = o0; bt = 0; }
+                else if ((int)(rt - nw->t) >= 0) {
+                    ba = bb = nw; bt = 0;
+                    if (n >= 2) {   /* past the newest: its last step on for at most 150 ms (the place only) */
+                        nb_snap *pv = NB_AT(n - 2); int st = (int)(nw->t - pv->t), ah = (int)(rt - nw->t); if (ah > 150) ah = 150;
+                        if (st > 0 && st < 600) { ba = pv; bb = nw; bt = 1.0f + (float)ah / (float)st; }
+                    }
+                } else for (u32 j = 0; j + 1 < n; j++) { nb_snap *x = NB_AT(j), *y = NB_AT(j + 1); if ((int)(rt - y->t) <= 0) { ba = x; bb = y; bt = (float)(int)(rt - x->t) / (float)(int)(y->t - x->t); break; } }
+                #undef NB_AT
+                if (ba) {
+                    if (bt > 1.0f) { for (int k = 0; k < 3; k++) v[k] = ba->p[k] + (bb->p[k] - ba->p[k]) * bt; for (int k = 3; k < 7; k++) v[k] = bb->p[k]; }
+                    else lerp7(ba->p, bb->p, bt, v);
+                }
+            }
+        }
         ((frame_set_rot_t)FN_SET_ROT)(c->frame, v + 3);
         ((frame_set_pos_t)FN_SET_POS)(c->frame, v);
         /* the actor's own position (+0x24..+0x2C): Update (0x572B80) copies it into frame+0x80 every tick; with Update
@@ -3389,6 +3536,7 @@ static void npc_apply_all(u32 now) {
         { float *ap = (float *)(c->actor + 0x24); ap[0] = v[0]; ap[1] = v[1]; ap[2] = v[2]; }
         for (u32 j = 0; j < c->nb; j++) {
             if (c->bmap[j] == 0xFFFFFFFFu) continue;
+            if (ba) lerp_bone(ba->b[j], bb->b[j], bt > 1.0f ? 1.0f : bt, v); else   /* 0.586 */
             lerp_bone(c->ba[j], c->bb[j], t, v);
             ((frame_set_rot_t)FN_SET_ROT)(c->bone[j], v);
             ((frame_set_pos_t)FN_SET_POS)(c->bone[j], v + 4);
@@ -3539,8 +3687,34 @@ static void THISCALL player_update(u32 self, u32 dt) {
     if (g_nstale && is_stale(self)) { g_upd_skipped++; return; }
     ((void(THISCALL *)(u32, u32))g_pupd_orig)(self, dt);
 }
+static u32 g_phit_fwd;   /* 0.568: inside phit_recv (a hit the host forwarded: no attacker pointer) */
+static u32 g_hhit_t;   /* 0.567: last hit on my Tommy by a human that is not in a car with me (a shot) */
+static int rc_riding(u32 me);
 static u32 THISCALL player_hit(u32 self, u32 a2, u32 a3, u32 a4, u32 a5, u32 a6, u32 a7, u32 a8, u32 a9) {
     if (g_proxy && self == g_proxy) return human27_hit(self, a2, a3, a4, a5, a6, a7, a8, a9); /* forwarding branch */
+    /* 0.567 (user): the client takes no damage from cars at all: riding in the car the peer drives, nothing but a
+       human's hit (a shot) counts; on foot, a hit by a car (the attacker is a car, or a human sitting in one that is
+       moving at me: run over) is refused. */
+    if (g_role >= 0) {
+        if (g_phit_fwd && a2 != 8 && rc_riding(self)) { g_hhit_t = GetTickCount() | 1; goto orig; }   /* a forwarded shot while riding */
+        int atype = a7 && okp(a7, 0x100) ? (int)rdf(a7 + 0x10) : -1;
+        u32 acar = atype == 27 && okp(a7, 0x100) ? rdf(a7 + 0x98) : 0;
+        int riding = rc_riding(self);
+        int shot = (atype == 27 && a7 != self && (!acar || acar != rdf(self + 0x98))) || (g_phit_fwd && a2 != 8);
+        /* 0.568 (user: run over on foot, dead at once; log: the host forwarded it, PHIT rx by "buiCousal", type 8, no
+           attacker): type 8 = a car's impact, refused on the client in any case */
+        /* on foot (client): the car itself, or its driver (seat 0) while it moves: run over. A passenger shooting from a car still counts. */
+        int carhit = (g_role == 1 && a2 == 8) || (g_role == 1 && !rdf(self + 0x98) && (atype == 4 || (atype == 27 && acar && rdf(a7 + 0xAC) == 0 && okp(acar, 0x2010) && *(float *)(acar + 0x60C) > 2.0f)));
+        if (carhit) shot = 0;
+        {   static u32 nl; if (g_diag && nl++ < 80) { put("PHIT: type "); putn(a2); put(" a3 "); putx(a3); put(" a4 "); putx(a4); put(" a5 "); putx(a5); put(" dmg_raw "); putx(a6);
+            put(" by type "); putn((u32)atype); put(acar ? " (in a car)" : ""); put(riding ? " | I ride" : ""); put("\r\n"); } }
+        if ((riding && !shot) || carhit) {
+            static u32 nl; if (nl++ < 30) { put("NOCARDMG: hit on my Tommy refused ("); put(riding ? "riding in the peer's car" : "hit by a car"); put(", type "); putn(a2); put(" by type "); putn((u32)atype); put(")\r\n"); }
+            return 1;
+        }
+        if (shot) g_hhit_t = GetTickCount() | 1;
+    }
+orig:
     if (g_god_t && GetTickCount() - g_god_t < GOD_MS) {   /* 0.458: the sewer drop */
         static u32 nl; if (nl++ < 20) { put("GOD: a hit on my Tommy refused, type "); putn(a2); put(" dmg_raw "); putx(a6); put("\r\n"); }
         return 1;
@@ -3973,12 +4147,12 @@ static void arrested(u32 caller) {
     if (g_role == 1) {
         pkt_dead d = {DEAD_MAGIC, ++g_dead_seq, g_host_epoch};
         for (int i = 0; i < 5; i++) sendto(g_sock, &d, sizeof(d), 0, &g_peer, sizeof(g_peer));
-        put("ARREST: I was arrested (menu from "); putx(caller); put("), telling the host\r\n");
+        put(caller == 0x005A52FFu ? "FAILMENU: my mission failed (menu from " : "ARREST: I was arrested (menu from "); putx(caller); put("), telling the host\r\n");
         client_go_dark("arrested");
         if (!g_restart_pending) { g_restart_pending = 1; g_end_epoch = g_host_epoch; }
     } else {
         wipe_send();
-        put("ARREST: host was arrested (menu from "); putx(caller); put("), client goes dark until the Retry\r\n");
+        put(caller == 0x005A52FFu ? "FAILMENU: host's mission failed (menu from " : "ARREST: host was arrested (menu from "); putx(caller); put("), client goes dark until the Retry\r\n");
     }
 }
 /* Game-over helpers (what ENDOFMISSION 0x46D3B0 case 0x25 does, reproduced by hand):
@@ -4208,7 +4382,9 @@ static void host_wipe_tick(void) {
     if (obj) { ((u32(THISCALL *)(u32, u32))0x0047A3E0u)(obj, 22980001u); r = menu_call(obj); }
     u32 act = r == 0x4FB ? 1 : r == 0x4FC ? 2 : (r == 0x4FD || r == 0x13) ? 3 : 0;
     if (act) *(u32 *)(m + 0x48) = act;
-    if (act == 3) { u32 f = me ? rdf(me + 0x68) : 0; g_retry_pending = GetTickCount(); if (!g_retry_pending) g_retry_pending = 1;
+    /* 0.583 (user: after the team-down Retry the client restarted twice, 5 s apart): Retry pending is no longer set here;
+       status_tick's "Retry seen" (mission+0x48 = 3, as for the game's own failed menu) sets it, with its place, once */
+    if (act == 3 && 0) { u32 f = me ? rdf(me + 0x68) : 0; g_retry_pending = GetTickCount(); if (!g_retry_pending) g_retry_pending = 1;
         for (int k = 0; k < 3; k++) g_retry_pos[k] = f ? ((float *)(f + 0x40))[k] : 0; }
     fade_set(0, 0);
     put("WIPE: menu result "); putx(r); put(" -> mission+0x48 = "); putn(act); put("\r\n");
@@ -4387,6 +4563,12 @@ static void arrested(u32 caller);
 void __attribute__((cdecl)) menu_log(u32 ret, u32 obj) {
     g_menu_caller = ret; g_menu_open = 1; g_menu_obj = obj;
     if (ret == 0x0049A459u) arrested(ret);   /* 0.126: the police's game-over menu (0x49A3D3.., text 980000) */
+    /* 0.584 (user: the client jumped down in mise08-kostel, its own menu came, the host knew nothing; the host's own one
+       did not darken the client): the mission update's "mission failed" menu (0x5A52FF, text 5980003) while
+       mission+0x2AD8 is set and the player is alive: the same as an arrest (client: as its death, dark until the host's
+       Retry, this menu held; host: the client goes dark and restarts with my Retry) */
+    {   u32 g1 = rdf(0x0063788Cu), m1 = g1 ? rdf(g1 + 0x24) : 0, me1 = m1 ? rdf(m1 + 0xE4) : 0;
+        if (ret == 0x005A52FFu && m1 && *(u8 *)(m1 + 0x2AD8) && me1 && !*(u8 *)(me1 + 0x5E) && *(float *)(me1 + 0x644) > 0.0f && !g_dark && !g_restart_pending) arrested(ret); }
     /* 0.312: the race's "damage and difficulty" dialog (0x5561DC, vt 0x6252A0, class "damageanddifficulty"): not shown,
        answered like Cancel (-1): the game's own settings stay - difficulty racer+0x38 (the dialog's 5 choices, the
        game sets 1 at 0x549D00; OK would copy its choice there) and damage racer+0x2C7 (default 1) */
@@ -4961,7 +5143,7 @@ static int van_take(const char *b) {
    step 1: the car the peer drives (its Tommy+0x98 = car) follows the peer: its Update is suppressed while the stream is
    fresh and its frame is moved toward the received position and rotation (smoothed). */
 static u32 g_car_upd_orig, g_car_tx, g_car_rx;
-static struct { u32 actor, hash, last_rx; float a[7], b[7]; u32 ta, tb, final, cflags, npt; float pt[10][3]; u32 use[8]; float park[3]; u32 scanned; u32 nx; u32 xo[8]; float xl[8][3]; u32 xrot[8]; u32 st_rx, st_new, st_len, st_loads, st_lastlen, pdoors; u8 st[8192]; } g_rc[4];   /* cars the peer drives */
+static struct { u32 actor, hash, last_rx; float a[7], b[7]; u32 ta, tb, final, cflags, npt; float pt[10][3]; u32 use[8]; float park[3]; u32 scanned; u32 nx; u32 xo[8]; float xl[8][3]; u32 xrot[8]; u32 st_rx, st_new, st_len, st_loads, st_lastlen, pdoors; u8 st[8192]; float sp[3], sq[4], sv[3], sa[3]; u32 s_rx, s_t; } g_rc[4];   /* cars the peer drives */   /* 0.557: s* = the newest MCV1 sample (local arrival s_rx) */
 static void rc_apply(int i, u32 now);
 static u32 g_send_car;   /* the car I stream as its driver */
 /* 0.66: the peer-driven car's Update runs again (0.56-0.65 skipped it: collision, shadow and "get in" points stayed where it
@@ -4970,6 +5152,183 @@ static u32 g_send_car;   /* the car I stream as its driver */
 static u32 g_car_dt = 16, g_trf_native_upd, g_trf_own_upd;
 static u32 g_trf_cars[16]; static u32 g_trf_cars_upd[16];
 u32 g_trf_rx_pub;   /* 0.552: the last host traffic packet (deform_check) */
+/* 0.557 (user): the peer's car as SA:COOP does it: the driver sends place, turn, speed and turn speed 30x a second
+   (MCV1), its full state only 4x (damage, doors, wheels). Here, before every Update of the copy: target = its place +
+   speed x the sample's age (<= 0.3 s); the copy's speed is set to (its speed + 4 x (target - where the copy is)), its
+   turn speed to the driver's, and its turn eased toward the driver's: the game's physics carries it there in ~1/4 s,
+   no jumps (0.554 / 0.555 moved the place against the loaded speeds: the physics fought it). > 10 m: put there. */
+static void car_sim_follow(u32 car);
+static void lerp7(const float *a, const float *b, float t, float *out);
+static u32 g_rvc_n, g_rvc_tp, g_st_skip;
+static int g_rvo, g_rvo_ok; static u32 g_rvo_t;   /* 0.558 */
+/* q (w, x, y, z, the frame's +0x9C) turned on by the world turn speed w (rad/s) for t s (VELDIAG: the yaw angle grows
+   with +y of car+0x490) */
+static void quat_turned(const float *q, const float *w, float t, float *out) {
+    float r2 = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+    for (int k = 0; k < 4; k++) out[k] = q[k];
+    if (r2 < 1e-8f) return;
+    float rate = x87_sqrt(r2), a = rate * t; if (a < 1e-4f) return;
+    float sn = x87_sin(a * 0.5f) / rate, cs = x87_cos(a * 0.5f);
+    float dw = cs, dx = w[0] * sn, dy = w[1] * sn, dz = w[2] * sn, qw = q[0], qx = q[1], qy = q[2], qz = q[3];
+    out[0] = dw * qw - dx * qx - dy * qy - dz * qz;
+    out[1] = dw * qx + dx * qw + dy * qz - dz * qy;
+    out[2] = dw * qy - dx * qz + dy * qw + dz * qx;
+    out[3] = dw * qz + dx * qy - dy * qx + dz * qw;
+}
+/* 0.560 (user): the peer's car on the same timeline as the traffic copies (~100 ms behind on the driver's clock): it was
+   shown at "now" (extrapolated), the traffic 100 ms back: a close pass on the host was an overlap here (at 15 m/s
+   1.5 m), the physics threw the car and the client riding in it died. Also smoother: the target is between two known
+   samples, not guessed ahead. Dry: ahead of the newest by its speed for up to 200 ms. */
+#define RCB_N 10
+typedef struct { u32 t; float p[3], q[4], v[3], w[3], st[7]; } rcb_s;
+static const float *g_rcb_push_st; static float g_rcb_st[7]; static int g_rcb_ok;   /* 0.566: steering in / out (beside the calls) */
+static rcb_s g_rcb[32][RCB_N]; static u32 g_rcb_n[32], g_rcb_h[32];   /* 0.581: 0-3 the peer's cars, 8-31 the streamed police cars */
+static void rcb_clear(int i) { g_rcb_n[i] = 0; g_rcb_h[i] = 0; }
+static void rcb_push(int i, u32 t, const float *p, const float *q, const float *v, const float *w) {
+    if (g_rcb_n[i]) { rcb_s *l = &g_rcb[i][(g_rcb_h[i] + RCB_N - 1) % RCB_N]; if ((int)(t - l->t) <= 0) return; }
+    rcb_s *s = &g_rcb[i][g_rcb_h[i]]; s->t = t;
+    for (int k = 0; k < 3; k++) { s->p[k] = p[k]; s->v[k] = v[k]; s->w[k] = w[k]; } for (int k = 0; k < 4; k++) s->q[k] = q[k];
+    for (int k = 0; k < 7; k++) s->st[k] = g_rcb_push_st ? g_rcb_push_st[k] : 0;
+    g_rcb_h[i] = (g_rcb_h[i] + 1) % RCB_N; if (g_rcb_n[i] < RCB_N) g_rcb_n[i]++;
+}
+/* target place / turn (out7), speed and turn speed at render time rt */
+static int rcb_sample(int i, u32 rt, float *out7, float *ov, float *ow) {
+    u32 n = g_rcb_n[i]; if (!n) return 0;
+    #define RCB_AT(j) (&g_rcb[i][(g_rcb_h[i] + RCB_N - n + (j)) % RCB_N])
+    rcb_s *o = RCB_AT(0);
+    if ((int)(rt - o->t) <= 0 || n == 1) {
+        for (int k = 0; k < 3; k++) { out7[k] = o->p[k]; ov[k] = o->v[k]; ow[k] = o->w[k]; } for (int k = 0; k < 4; k++) out7[3 + k] = o->q[k];
+        for (int k = 0; k < 7; k++) g_rcb_st[k] = o->st[k]; return 1;
+    }
+    for (u32 j = 0; j + 1 < n; j++) {
+        rcb_s *a = RCB_AT(j), *b = RCB_AT(j + 1);
+        if ((int)(rt - b->t) <= 0) {
+            float u = (float)(int)(rt - a->t) / (float)(int)(b->t - a->t);
+            float A[7], B[7]; for (int k = 0; k < 3; k++) { A[k] = a->p[k]; B[k] = b->p[k]; } for (int k = 0; k < 4; k++) { A[3 + k] = a->q[k]; B[3 + k] = b->q[k]; }
+            lerp7(A, B, u, out7);
+            for (int k = 0; k < 3; k++) { ov[k] = a->v[k] + (b->v[k] - a->v[k]) * u; ow[k] = a->w[k] + (b->w[k] - a->w[k]) * u; }
+            for (int k = 0; k < 7; k++) g_rcb_st[k] = a->st[k] + (b->st[k] - a->st[k]) * u;
+            return 1;
+        }
+    }
+    rcb_s *b = RCB_AT(n - 1); int ah = (int)(rt - b->t); if (ah > 200) ah = 200;
+    float age = (float)ah / 1000.0f;
+    for (int k = 0; k < 3; k++) { out7[k] = b->p[k] + b->v[k] * age; ov[k] = b->v[k]; ow[k] = b->w[k]; }
+    quat_turned(b->q, b->w, age, out7 + 3);
+    for (int k = 0; k < 7; k++) g_rcb_st[k] = b->st[k];
+    #undef RCB_AT
+    return 1;
+}
+/* 0.564 diag: is the stutter at the full-state loads? Each Update of the peer's car: how far its move differs from
+   the move of the step before (scaled by dt) = a "jerk", in cm, and the turn the same way (degrees, from the quat).
+   Steps within 3 Updates after a load vs the others; every 10 s. */
+static u32 g_ld_n[4], g_ld_seen[4];
+static float g_lj_sum[2], g_lj_max[2], g_lr_sum[2], g_lr_max[2]; static u32 g_lj_n[2], g_lj_big[2];
+static void rc_jerk(int i, u32 car, u32 dt, u32 now) {
+    static u32 pcar[4], pdt[4], after[4]; static float pp[4][3], pd[4][3], pq[4][4], pa[4]; static int ok[4];
+    u32 f = rdf(car + 0x68); if (!okp(f, 0x130) || !dt || dt > 100) { ok[i] = 0; return; }
+    float *p = (float *)(f + 0x40), *q = (float *)(f + 0x9C);
+    if (g_ld_n[i] != g_ld_seen[i]) { g_ld_seen[i] = g_ld_n[i]; after[i] = 3; }
+    if (pcar[i] != car) { pcar[i] = car; ok[i] = 0; }
+    float d[3]; for (int k = 0; k < 3; k++) d[k] = p[k] - pp[i][k];
+    float dot = 0; for (int k = 0; k < 4; k++) dot += q[k] * pq[i][k]; if (dot < 0) dot = -dot; if (dot > 1) dot = 1;
+    float ang = 2.0f * x87_sqrt(1.0f - dot * dot) * 57.2958f;   /* small-angle turn this step, degrees */
+    if (ok[i] >= 2) {
+        float sc = (float)dt / (float)pdt[i], j2 = 0;
+        for (int k = 0; k < 3; k++) { float e = d[k] - pd[i][k] * sc; j2 += e * e; }
+        float j = x87_sqrt(j2) * 100.0f, r = ang - pa[i] * sc; if (r < 0) r = -r;
+        int c = after[i] ? 1 : 0;
+        g_lj_sum[c] += j; if (j > g_lj_max[c]) g_lj_max[c] = j; g_lr_sum[c] += r; if (r > g_lr_max[c]) g_lr_max[c] = r; g_lj_n[c]++; if (j > 2.0f || r > 0.5f) g_lj_big[c]++;
+    }
+    if (after[i]) after[i]--;
+    for (int k = 0; k < 3; k++) { pd[i][k] = d[k]; pp[i][k] = p[k]; } for (int k = 0; k < 4; k++) pq[i][k] = q[k];
+    pa[i] = ang; pdt[i] = dt; if (ok[i] < 2) ok[i]++;
+    static u32 lp; if (now - lp > 10000 && (g_lj_n[0] || g_lj_n[1])) { lp = now;
+        for (int c = 1; c >= 0; c--) { u32 n = g_lj_n[c] ? g_lj_n[c] : 1;
+            put(c ? "LOADJERK after a load: " : "LOADJERK other steps:  "); putn(g_lj_n[c]); put(" steps, move jerk avg "); putf(g_lj_sum[c] / n); put(" cm max "); putf(g_lj_max[c]);
+            put(", turn jerk avg "); putf(g_lr_sum[c] / n); put(" deg max "); putf(g_lr_max[c]); put(", big (>2 cm or >0.5 deg) "); putn(g_lj_big[c]); put("\r\n");
+            g_lj_sum[c] = g_lj_max[c] = g_lr_sum[c] = g_lr_max[c] = 0; g_lj_n[c] = g_lj_big[c] = 0; }
+    }
+}
+static float g_rot_err;   /* 0.572: the copy's last rotation error, degrees */
+static void rc_ctl_apply(int i, u32 car, int after) {
+    if (!okp(car, 0x700)) return;
+    for (int k = 0; k < 7; k++) { float v = g_rcb_st[k]; if (!(v > -2.0f && v < 2.0f)) return; }
+    if (g_diag && !after) { static u32 lp; u32 nw = GetTickCount(); if (nw - lp > 10000) { lp = nw;
+        put("CTRL: copy had"); for (int k = 0; k < 7; k++) { put(" "); putf(*(float *)(car + k_ctl_off[k])); }
+        put(" | driver's"); for (int k = 0; k < 7; k++) { put(" "); putf(g_rcb_st[k]); } put("\r\n"); } }
+    for (int k = 0; k < 7; k++) *(float *)(car + k_ctl_off[k]) = g_rcb_st[k];
+    (void)i;
+}
+static void veh_correct(int i, u32 car, u32 dt, u32 now, u32 s_rx, int vo_ok, int vo);
+static void rc_vel_correct(int i, u32 car, u32 dt, u32 now) { veh_correct(i, car, dt, now, g_rc[i].s_rx, g_rvo_ok, g_rvo); }
+/* 0.581: the correction of a streamed car by its buffer i (the peer's cars 0-3, the police cars 8-31); s_rx = its last
+   sample's arrival, vo = the sender's clock offset */
+static void veh_correct(int i, u32 car, u32 dt, u32 now, u32 s_rx, int vo_ok, int vo) {
+    if (!s_rx || now - s_rx > 500) return;
+    u32 f = rdf(car + 0x68); if (!okp(f, 0x130)) return;
+    /* 0.558: the age on the driver's clock (a late sample is older than its arrival says: the target jumped with the
+       jitter, small stutters on a straight road); the turn on by the turn speed as the place by the speed (in a bend
+       the copy was eased back to an old turn: the stutter was worst there) */
+    if (!vo_ok) return;
+    u32 rt = now - (u32)vo - 100;   /* 0.560: as the traffic (TSB_DELAY) */
+    float tq[7], tv[3], tw[3];
+    if (!rcb_sample(i, rt, tq, tv, tw)) return;
+    /* 0.566 (user: straight is smooth with 0.565, bends still slip / jerk; LOADJERK: the turn jerks right after a load,
+       STEERDIAG: +0x698 / +0x694 follow the yaw rate): the driver's steering on the same timeline, every Update, so the
+       copy's own physics turns as the driver's did between loads */
+    /* 0.567: off (0.566 test: steering alone made it worse). 0.570 (KEYDIAG: +0x694 steer input 0.98, +0x698 steer
+       angle, +0x414/+0x42C/+0x5B0 gas, +0x43C brake, +0x428 handbrake): as SA:COOP, all the driver's controls, before
+       the Update and again after it (car_update), so the driverless copy is not braked / held by its own idle controls */
+    rc_ctl_apply(i, car, 0); g_rcb_ok = 1;
+    float *cur = (float *)(f + 0x40), *v = (float *)(car + 0x2000), *w = (float *)(car + 0x490);
+    float e[3], d2 = 0;
+    for (int k = 0; k < 3; k++) { e[k] = tq[k] - cur[k]; d2 += e[k] * e[k]; }
+    if (g_diag && d2 > 9.0f) {   /* 0.571 diag (user: random big slips in bends): what is going on when the copy is > 3 m off */
+        static u32 lsp, nsp; if (now - lsp >= 250 && nsp < 400) { lsp = now; nsp++;
+            u32 nb = g_rcb_n[i]; rcb_s *nw = nb ? &g_rcb[i][(g_rcb_h[i] + RCB_N - 1) % RCB_N] : 0;
+            float sp = x87_sqrt(tv[0] * tv[0] + tv[1] * tv[1] + tv[2] * tv[2]);
+            float dv[3]; for (int k = 0; k < 3; k++) dv[k] = v[k] - tv[k];
+            float near = 9999; u32 nc = 0;
+            for (int k = 0; k < 16; k++) { u32 tc = g_trf_cars[k]; if (!tc || tc == car) continue; u32 tf = rdf(tc + 0x68); if (!okp(tf, 0x50)) continue;
+                float *p = (float *)(tf + 0x40); float dx = p[0] - cur[0], dy = p[1] - cur[1], dz = p[2] - cur[2], dd = x87_sqrt(dx * dx + dy * dy + dz * dz); if (dd < near) { near = dd; nc = tc; } }
+            put("SPIKE: copy "); putf(x87_sqrt(d2)); put(" m off, speed "); putf(sp); put(" m/s, yaw rate "); putf(tw[1]);
+            put(", its own speed off by "); putf(x87_sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]));
+            put(", turn off "); putf(g_rot_err); put(" deg");
+            put(" | samples "); putn(nb); put(", render vs newest "); if (nw) { int ah = (int)(rt - nw->t); if (ah < 0) { put("-"); ah = -ah; } putn((u32)ah); } put(" ms, last packet "); putn(now - s_rx); put(" ms ago");
+            put(" | nearest traffic car "); putf(near); put(" m"); if (nc) { put(" \""); putsafe(frame_name(rdf(nc + 0x68)), 20); put("\""); }
+            put(d2 > 100.0f ? " -> PUT IN PLACE\r\n" : "\r\n");
+        }
+    }
+    if (d2 > 100.0f) {
+        ((frame_set_rot_t)FN_SET_ROT)(f, tq + 3); ((frame_set_pos_t)FN_SET_POS)(f, tq); ((frame_update_t)vfn(f, 0x18))(f);
+        car_sim_follow(car);
+        for (int k = 0; k < 3; k++) { v[k] = tv[k]; w[k] = tw[k]; }
+        g_rvc_tp++; return;
+    }
+    for (int k = 0; k < 3; k++) { v[k] = tv[k] + e[k] * 4.0f; w[k] = tw[k]; }
+    /* 0.572 (SPIKE: in bends the copy's own speed was 20-38 m/s off the driver's at 15 m/s, no traffic near, packets
+       fine; then > 10 m off and put in place again and again): the turn was eased by writing the frame's rotation every
+       frame (+ car_sim_follow), which turns the body but not the simulation's wheel / contact points: the physics
+       answered with a kick. Now the turn is corrected the way the place is, by the turn speed: w = driver's + 6 x the
+       rotation error (world axis x angle, from d = target * conj(current)), at most 4 rad/s more. No rotation written. */
+    {   float *cq = (float *)(f + 0x9C), *t4 = tq + 3;
+        float cw = cq[0], cx = -cq[1], cy = -cq[2], cz = -cq[3];
+        float dw = t4[0] * cw - t4[1] * cx - t4[2] * cy - t4[3] * cz;
+        float dx = t4[0] * cx + t4[1] * cw + t4[2] * cz - t4[3] * cy;
+        float dy = t4[0] * cy - t4[1] * cz + t4[2] * cw + t4[3] * cx;
+        float dz = t4[0] * cz + t4[1] * cy - t4[2] * cx + t4[3] * cw;
+        if (dw < 0) { dx = -dx; dy = -dy; dz = -dz; dw = -dw; }
+        /* 0.574 (user: with 0.572 the copy leans left / right and back on a straight): only the yaw (world y) is
+           corrected; the lean and pitch are left to the copy's own suspension (with the driver's turn speed) */
+        float c[3] = { 0.0f, dy * 12.0f, 0.0f };   /* 2 x 6 */
+        if (c[1] > 4.0f) c[1] = 4.0f; if (c[1] < -4.0f) c[1] = -4.0f;
+        for (int k = 0; k < 3; k++) w[k] = tw[k] + c[k];
+        g_rot_err = 2.0f * x87_sqrt(dx * dx + dy * dy + dz * dz) * 57.2958f;
+    }
+    g_rvc_n++;
+}
+static int rbc_update_hook(u32 self, u32 dt, u32 now);
 static void THISCALL car_update(u32 self, u32 dt) {
     u32 now = GetTickCount();
     if (dt && dt < 200) g_car_dt = dt;
@@ -4977,12 +5336,16 @@ static void THISCALL car_update(u32 self, u32 dt) {
     for (int i = 0; i < 16; i++) if (g_trf_cars[i] == self) { g_trf_cars_upd[i] = now; g_trf_native_upd++; break; }
     /* 0.66 ran the game's Update between two placements: worse (still not solid, both-at-the-wheel went wild, cars lost
        after a retry). Back to skipping it while the stream is fresh. */
-    for (int i = 0; i < 4; i++) if (g_rc[i].actor == self && self != g_send_car && ((g_rc[i].last_rx && now - g_rc[i].last_rx < 600) || (g_rc[i].st_rx && now - g_rc[i].st_rx < 400))) {
+    for (int i = 0; i < 4; i++) if (g_rc[i].actor == self && self != g_send_car && ((g_rc[i].last_rx && now - g_rc[i].last_rx < 600) || (g_rc[i].st_rx && now - g_rc[i].st_rx < 1000))) {
         /* 0.72: with the full state stream (MCV2) the game's own Update runs: it carries the car between loads
            (velocities included), and keeps its collision and shadow */
-        if (g_rc[i].st_rx && now - g_rc[i].st_rx < 400) break;
+        if (g_rc[i].st_rx && now - g_rc[i].st_rx < 1000) { if (g_diag) rc_jerk(i, self, dt, now); g_rcb_ok = 0; rc_vel_correct(i, self, dt, now);
+            ((void(THISCALL *)(u32, u32))g_car_upd_orig)(self, dt);
+            if (g_rcb_ok) rc_ctl_apply(i, self, 1);   /* 0.570: again after the step (wheels, brake lights) */
+            return; }   /* 0.557: 4 states a second now */
         return;
     }
+    if (rbc_update_hook(self, dt, now)) return;   /* 0.581: a streamed police car */
     ((void(THISCALL *)(u32, u32))g_car_upd_orig)(self, dt);
 }
 static int g_passenger;   /* coop.ini passenger=1: while the peer drives, the other doors stay open (ride along) */
@@ -5407,7 +5770,51 @@ static void car_state_load(int i) {
     u32 dfirst = 1;
     { u32 g = rdf(0x0063788Cu), mm = g ? rdf(g + 0x24) : 0, me = mm ? rdf(mm + 0xE4) : 0; if (me && rdf(me + 0x98) == car && rdf(me + 0xAC) == 0) dfirst = 0; }
     blob_strip_children(p, n);   /* 0.391 */
+    /* 0.557: the copy's place, turn and speeds stay (the MCV1 correction moves it); the state brings the rest. A state
+       far (> 10 m) from where the copy is (first load, a teleport) is taken whole. */
+    u32 kf = rdf(car + 0x68); float kp[7], kv[3], kw[3]; int keep = g_rc[i].st_loads && g_rc[i].s_rx && GetTickCount() - g_rc[i].s_rx < 300 && okp(kf, 0x130);
+    if (keep) { for (int k = 0; k < 3; k++) { kp[k] = ((float *)(kf + 0x40))[k]; kv[k] = ((float *)(car + 0x2000))[k]; kw[k] = ((float *)(car + 0x490))[k]; } for (int k = 0; k < 4; k++) kp[3 + k] = ((float *)(kf + 0x9C))[k]; }
+    static float lb[0x880]; int ldg = g_diag && keep && okp(car, 0x2200);
+    if (ldg) for (u32 k = 0; k < 0x880; k++) lb[k] = ((float *)car)[k];
+    /* 0.565 (LOADJERK: ~1.5 m jump in the steps right after a load, ~1 cm otherwise; LOADDIFF: the sim body fields
+       +0x2AC..+0x2FC, +0x390..+0x410, +0xD88..+0xDD0 moved by the load): the copy's physics body is kept as a whole.
+       Saved before, written back after; a dword that is (or becomes) a readable pointer is left as the load made it. */
+    static const u16 kr[][2] = { { 0x200, 0x4A0 }, { 0xD80, 0xDE0 } };
+    static u32 kb[2][0x2A0 / 4]; int kbody = keep && okp(car, 0xDE0);
+    if (kbody) for (int r = 0; r < 2; r++) for (u32 o = kr[r][0]; o < kr[r][1]; o += 4) kb[r][(o - kr[r][0]) / 4] = rdf(car + o);
     u8 ok = ((u8(THISCALL *)(u32, u8 **))vfn(car, 0x60))(car, &p);
+    if (keep && ok && rdf(car + 0x68) == kf) {
+        float *np = (float *)(kf + 0x40), dx = np[0] - kp[0], dy = np[1] - kp[1], dz = np[2] - kp[2];
+        if (dx * dx + dy * dy + dz * dz < 100.0f) {
+            ((frame_set_rot_t)FN_SET_ROT)(kf, kp + 3); ((frame_set_pos_t)FN_SET_POS)(kf, kp); ((frame_update_t)vfn(kf, 0x18))(kf);
+            if (kbody) {
+                static u32 nr, nk; u32 rs = 0, sk = 0;
+                for (int r = 0; r < 2; r++) for (u32 o = kr[r][0]; o < kr[r][1]; o += 4) {
+                    u32 ov = kb[r][(o - kr[r][0]) / 4], nv = rdf(car + o);
+                    if (ov == nv) continue;
+                    if (okp(ov, 4) || okp(nv, 4)) { sk++; continue; }
+                    *(u32 *)(car + o) = ov; rs++;
+                }
+                static u32 lgl; if (g_diag && lgl++ < 5) { put("LOADKEEP: physics body kept, "); putn(rs); put(" dwords put back, "); putn(sk); put(" pointer-like left\r\n"); }
+            } else car_sim_follow(car);
+            for (int k = 0; k < 3; k++) { ((float *)(car + 0x2000))[k] = kv[k]; ((float *)(car + 0x490))[k] = kw[k]; }
+        }
+    }
+    g_ld_n[i]++;
+    if (ldg && ok) {   /* 0.564 diag: which car floats a load changes (after the place / turn / speeds were put back) */
+        static float ls[0x880]; static u32 lnl, lpt;
+        for (u32 k = 0; k < 0x880; k++) { float a = lb[k], b = ((float *)car)[k]; if (a > -1e4f && a < 1e4f && b > -1e4f && b < 1e4f) { float d = b - a; if (d < 0) d = -d; ls[k] += d; } }
+        lnl++;
+        u32 nw = GetTickCount();
+        if (lnl >= 10 && nw - lpt > 20000) { lpt = nw;
+            put("LOADDIFF after "); putn(lnl); put(" loads, biggest avg change per load:");
+            static u8 used[0x880]; for (u32 k = 0; k < 0x880; k++) used[k] = 0;
+            for (int r = 0; r < 16; r++) { float best = 0; u32 bk = 0;
+                for (u32 k = 0; k < 0x880; k++) if (!used[k] && ls[k] > best) { best = ls[k]; bk = k; }
+                if (best <= 0) break; used[bk] = 1; put(" +"); putx(bk * 4); put("="); putf(best / lnl); }
+            put("\r\n"); for (u32 k = 0; k < 0x880; k++) ls[k] = 0; lnl = 0;
+        }
+    }
     if (dn && rdf(car + 0xD14) == db && rdf(car + 0xD18) == de)
         for (u32 k = dfirst; k < dn; k++) for (u32 j = 0; j < 0x24; j++) ((u8 *)db)[k * 0x24 + j] = dsave[k][j];
     if (lp) { ls[0] = 0x8B; ls[1] = 0x83; ls[2] = 0xCC; ls[3] = 0x21; ls[4] = 0x00; ls[5] = 0x00; VirtualProtect(ls, 6, lold, &lold); }
@@ -5421,6 +5828,11 @@ static void car_state_load(int i) {
             if (sc && rdf(sc) && okp(f, 0x130)) ((void(THISCALL *)(u32, u32))0x0047ADF0u)(sc, f); }
     }
     if (g_rc[i].st_loads++ == 0) { put("CARS: first load into \""); putsafe(frame_name(rdf(car + 0x68)), 30); put("\", read "); putn((u32)(p - g_rc[i].st)); put(" of "); putn(n); put("\r\n"); }
+}
+static int rc_riding(u32 me) {   /* 0.567: my Tommy sits in a car the peer drives (stream fresh) */
+    u32 car = okp(me, 0x100) ? rdf(me + 0x98) : 0, now = GetTickCount(); if (!car || car == g_send_car) return 0;
+    for (int i = 0; i < 4; i++) if (g_rc[i].actor == car && g_rc[i].last_rx && now - g_rc[i].last_rx < 1500) return 1;
+    return 0;
 }
 static int rc_fed(u32 car) {
     u32 now = GetTickCount();
@@ -6297,7 +6709,7 @@ static void rcc_tick(u32 now) {
 /* 0.136: roadblock cars. The police manager takes a scene car "road_bl_C_<n>" (poli00) and puts it where the traffic
    police car was (that one is hidden). Host: every 200 ms each road_bl_C car: shown flag, place ("MRC1"); the client puts
    its car of the same name there. */
-typedef struct { u32 magic, epoch, hash, vis; float p[3], q[4]; u32 mhash, id; } pkt_rbc;   /* 0.438: + id = the host car itself (the game renames it: road_bl_C_3 -> corepoli_0002 when the cops get back in) */
+typedef struct { u32 magic, epoch, hash, vis; float p[3], q[4]; u32 mhash, id; u32 t; float v[3], w[3], ctl[7]; } pkt_rbc;   /* 0.581: + host time, speed, turn speed, controls */   /* 0.438: + id = the host car itself (the game renames it: road_bl_C_3 -> corepoli_0002 when the cops get back in) */
 static int name_rbc0(const char *n) { return n[0] == 'r' && n[1] == 'o' && n[2] == 'a' && n[3] == 'd' && n[4] == '_' && n[5] == 'b' && n[6] == 'l' && n[7] == '_' && n[8] == 'C'; }
 /* 0.437 (user): + the traffic police cars "corepoli_<n>" (0.436 log: the host's corepoli_0001 with two cops in it was not
    streamed, the client had none there) */
@@ -6305,7 +6717,7 @@ static int name_rbc(const char *n) { return name_rbc0(n) || (n[0] == 'c' && n[1]
 static u32 g_rbc_rx;   /* 0.437: client: last police car packet */
 static void rbc_send(u32 now) {
     static u32 last, lastsig[32], lastsnd[32];
-    if (g_role != 0 || g_sock == 0xFFFFFFFFu || now - last < 50) return;   /* 0.407 (user): 200 -> 50 ms, the chasing cop car went at 5 fps */
+    if (g_role != 0 || g_sock == 0xFFFFFFFFu || now - last < 33) return;   /* 0.407 (user): 200 -> 50 ms, the chasing cop car went at 5 fps; 0.581: 33 ms */
     last = now;
     u32 b = rdf(0x0063D2BCu), e = rdf(0x0063D2C0u), k = 0;
     if (!b || e < b || (e - b) / 4 > 4096) return;
@@ -6317,8 +6729,10 @@ static void rbc_send(u32 now) {
         for (int q = 0; q < 3; q++) pk.p[q] = ((float *)(f + 0x40))[q];
         for (int q = 0; q < 4; q++) pk.q[q] = ((float *)(f + 0x9C))[q];
         if (pk.p[0] * pk.p[0] + pk.p[2] * pk.p[2] < 1.0f) pk.vis = 0; /* 0.140: unplaced pool car at 0,0 */
+        pk.t = now; for (int q = 0; q < 3; q++) { pk.v[q] = ((float *)(car + 0x2000))[q]; pk.w[q] = ((float *)(car + 0x490))[q]; }
+        for (int q = 0; q < 7; q++) pk.ctl[q] = *(float *)(car + k_ctl_off[q]);   /* 0.581 */
         u32 sig = pk.vis * 7 + *(u32 *)&pk.p[0] * 3 + *(u32 *)&pk.p[2];
-        if (sig != lastsig[k] || now - lastsnd[k] >= 1000) {   /* 0.438: every car at least once a second (was: one 50 ms slot in 2 s) */
+        if (pk.vis || sig != lastsig[k] || now - lastsnd[k] >= 1000) {   /* 0.438: every car at least once a second (was: one 50 ms slot in 2 s); 0.581: a shown one every time (33 ms) */
             lastsnd[k] = now;
             sendto(g_sock, (const char *)&pk, sizeof(pk), 0, &g_peer, sizeof(g_peer));
             if (sig != lastsig[k] && pk.vis) { static u32 nl; if (nl++ < 20) { put("RBC host: "); put(nm); put(" at "); putf(pk.p[0]); put(" "); putf(pk.p[2]); put("\r\n"); } }
@@ -6342,8 +6756,27 @@ static void rbc_place(u32 car, const float *p, const float *q) {
     ((void(THISCALL *)(u32, u32))0x004C31E0u)(car + 0x70, 0);
     ((void(THISCALL *)(u32))0x00422EE0u)(car);
 }
+static u32 g_rbs_rx[24], g_rbs_hk[24]; static int g_bvo, g_bvo_ok; static u32 g_bvo_t;   /* 0.581: police car samples: last arrival, host clock offset; 0.582: last Update hook */
 static void rbc_smooth(u32 now) {
     if (g_role != 1) return;
+    /* 0.582 (user: with 0.581 the police car moved once a second): the client's pool police cars get no Update (no
+       physics, no "speed correction" log): 0.581 only placed them at > 10 m off. Now every tick each one is placed at its
+       buffered place / turn 100 ms back on the host's clock, between two samples (as the traffic) - unless its Update
+       ran (then rbc_update_hook drives it). */
+    for (int i = 0; i < 24; i++) {
+        if (!g_rbm_h[i] || !g_rbs_rx[i] || now - g_rbs_rx[i] > 500 || !g_bvo_ok) continue;
+        if (g_rbs_hk[i] && now - g_rbs_hk[i] < 200) continue;
+        u32 car = g_rbm_car[i]; if (!okp(car, 0x2200) || rdf(car) != 0x00623618u) continue;
+        u32 f = rdf(car + 0x68); if (!okp(f, 0x130) || !(rdf(f + 0xAC) & 1)) continue;
+        float tq[7], tv[3], tw[3];
+        if (!rcb_sample(8 + i, now - (u32)g_bvo - 100, tq, tv, tw)) continue;
+        float *w = (float *)(f + 0x40), *q = (float *)(f + 0x9C), dx = w[0] - tq[0], dy = w[1] - tq[1], dz = w[2] - tq[2];
+        float dot = q[0] * tq[3] + q[1] * tq[4] + q[2] * tq[5] + q[3] * tq[6]; if (dot < 0) dot = -dot;
+        if (dx * dx + dy * dy + dz * dz < 0.0001f && dot > 0.99999f) continue;
+        rbc_place(car, tq, tq + 3);
+        static u32 nl; if (nl++ < 5) { put("RBC: police car \""); putsafe(frame_name(f), 20); put("\" placed from its buffer every tick\r\n"); }
+    }
+    if (1) return;
     for (int i = 0; i < 24; i++) {
         if (!g_rbm_h[i] || !g_rbs_t1[i] || now - g_rbs_t1[i] > 300) continue;
         u32 car = g_rbm_car[i]; if (!okp(car, 0x2200) || rdf(car) != 0x00623618u) { g_rbs_t1[i] = 0; continue; }
@@ -6356,6 +6789,19 @@ static void rbc_smooth(u32 now) {
         if (dx * dx + dz * dz < 0.0004f) continue;
         rbc_place(car, p, g_rbs_q[i]);
     }
+}
+static int rbc_update_hook(u32 self, u32 dt, u32 now) {   /* 0.581 */
+    if (g_role != 1) return 0;
+    for (int i = 0; i < 24; i++) {
+        if (!g_rbm_h[i] || g_rbm_car[i] != self || !g_rbs_rx[i] || now - g_rbs_rx[i] > 500) continue;
+        g_rbs_hk[i] = now | 1;
+        g_rcb_ok = 0; veh_correct(8 + i, self, dt, now, g_rbs_rx[i], g_bvo_ok, g_bvo);
+        ((void(THISCALL *)(u32, u32))g_car_upd_orig)(self, dt);
+        if (g_rcb_ok) rc_ctl_apply(8 + i, self, 1);
+        { static u32 nl; if (nl++ < 5) { put("RBC: police car \""); putsafe(frame_name(rdf(self + 0x68)), 20); put("\" driven by the speed correction\r\n"); } }
+        return 1;
+    }
+    return 0;
 }
 static int rbc_mapped(u32 car) { for (int i = 0; i < 24; i++) if (g_rbm_h[i] && g_rbm_car[i] == car) return 1; return 0; }
 static void rbc_recv(void *buf, int len) {
@@ -6399,11 +6845,18 @@ static void rbc_recv(void *buf, int len) {
         if (si >= 0) g_rbm_t[si] = GetTickCount() | 1;
         if (si >= 0) { u32 nw = GetTickCount();
             if (g_rbs_t1[si] && nw - g_rbs_t1[si] < 400 && was) { for (int j = 0; j < 3; j++) g_rbs_p0[si][j] = g_rbs_p1[si][j]; g_rbs_t0[si] = g_rbs_t1[si]; } else g_rbs_t0[si] = 0;
-            for (int j = 0; j < 3; j++) g_rbs_p1[si][j] = pk->p[j]; for (int j = 0; j < 4; j++) g_rbs_q[si][j] = pk->q[j]; g_rbs_t1[si] = nw | 1; }
+            for (int j = 0; j < 3; j++) g_rbs_p1[si][j] = pk->p[j]; for (int j = 0; j < 4; j++) g_rbs_q[si][j] = pk->q[j]; g_rbs_t1[si] = nw | 1;
+            /* 0.581: the sample into the car's buffer (8 + si), the host clock offset as for the peer's car */
+            int o = (int)(nw - pk->t);
+            if (!g_bvo_ok || o < g_bvo || o - g_bvo > 3000) { g_bvo = o; g_bvo_ok = 1; g_bvo_t = nw; }
+            else if (nw - g_bvo_t >= 200) { g_bvo += (int)((nw - g_bvo_t) / 200); g_bvo_t = nw; if (g_bvo > o) g_bvo = o; }
+            if (!g_rbs_rx[si] || nw - g_rbs_rx[si] > 600 || !was) rcb_clear(8 + si);
+            g_rcb_push_st = pk->ctl; rcb_push(8 + si, pk->t, pk->p, pk->q, pk->v, pk->w); g_rcb_push_st = 0;
+            g_rbs_rx[si] = nw | 1; }
     }
     if (pk->vis) {
         float *w = (float *)(f + 0x40), dx = w[0] - pk->p[0], dz = w[2] - pk->p[2];
-        if (dx * dx + dz * dz > 0.04f || !was) {
+        if (!was || dx * dx + dz * dz > 100.0f) {   /* 0.581: placed when shown or > 10 m off; else the speed correction moves it (was: every packet > 20 cm) */
             ((frame_set_rot_t)FN_SET_ROT)(f, pk->q);
             ((frame_set_pos_t)FN_SET_POS)(f, pk->p);
             for (int q = 0; q < 3; q++) ((float *)(car + 0x24))[q] = pk->p[q];
@@ -6629,8 +7082,15 @@ static void chat_recv(void *buf, int len) {
     chat_add(nm, pk->text, 0xFFF0D060u);
     put("CHAT rx: "); putsafe(nm, 30); putsafe(pk->text, CHAT_LEN); put("\r\n");
 }
+static volatile u32 g_taxi_req;   /* 0.575: /skipN typed (handled on the game thread, taxi_tick) */
 static void chat_send(void) {
     if (!g_chat_inlen) return;
+    if (g_chat_inlen >= 6 && g_chat_in[0] == '/' && (g_chat_in[1] | 0x20) == 's' && (g_chat_in[2] | 0x20) == 'k' && (g_chat_in[3] | 0x20) == 'i' && (g_chat_in[4] | 0x20) == 'p'
+        && g_chat_in[5] >= '1' && g_chat_in[5] <= '5' && g_chat_inlen == 6) {   /* 0.575: a command, not sent to the other player */
+        g_taxi_req = (u32)(g_chat_in[5] - '0');
+        put("CHAT cmd: /skip"); putn(g_taxi_req); put("\r\n");
+        return;
+    }
     static u32 seq; static pkt_cht pk;
     pk.magic = CHT_MAGIC; pk.seq = (GetTickCount() & 0xFFFF0000u) | (++seq & 0xFFFF);
     for (int k = 0; k < 24; k++) pk.name[k] = 0;
@@ -7932,6 +8392,20 @@ static void carry_freeze(const char *why) {
         if (c && okp(cf, 0x130)) { ((void(THISCALL *)(u32, u32))0x0057E500u)(me, cf); g_my_mode = 0; put("M18M: out of the car for the load (no car carried)\r\n"); }
         g_carry_my = 0;
     }
+    /* 0.579 (user): the taxi mission's end (-> mise02-ulicka) with the client at the wheel of its own car (F10 with it):
+       the eject below made the car again in the next scene and seated the client in it after the cutscene. The client
+       gets out right before the change, the car goes under the map, nothing is carried or made again: on foot there. */
+    if (g_taxi_on) {
+        if (g_role == 1 && g_carry_my == 2) {
+            u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0, c = me ? rdf(me + 0x98) : 0, cf = c ? rdf(c + 0x68) : 0;
+            if (c && okp(cf, 0x130) && c != g_peer_car) {
+                ((void(THISCALL *)(u32, u32))0x0057E500u)(me, cf);
+                put(rdf(me + 0x98) ? "TAXI: out of my car at the mission's end FAILED\r\n" : "TAXI: out of my car at the mission's end, the car goes away (not carried)\r\n");
+                if (!rdf(me + 0x98)) { if (c == g_cc_car) g_cc_car = 0; cc_park(c); g_my_mode = 0; g_carry_my = 0; }
+            }
+        }
+        if (g_role == 0 && g_carry_peer == 2) g_carry_peer = 0;
+    }
     if (g_cm_m16k) {
         if (g_role == 1) {
             u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0, hc = g_peer_car;
@@ -8175,6 +8649,9 @@ static void cs_tick(u32 now) {
       if (playing && g_cs_lock_pend_t) {   /* 0.515: armed by the cutscene file (motel intro) */
           if ((int)(now - g_cs_lock_pend_t) < 30000 && !play_t) { play_t = now | 1; g_cs_lock_ms = g_cs_lock_pend_ms; put("CUTSCENE: armed by its file (motel intro / parking garage): no skip for 10 s\r\n"); }
           g_cs_lock_pend_t = 0; }   /* 0.513 (user): + the mise04-motorest intro, 10 s (FordA left on the road when skipped at once) */
+      /* 0.580 (user): every other cutscene too: no skip in its first 10 s (a quick skip over the internet could break
+         things). The special ones above (galery 8 s, motel intro / parking garage 10 s) keep their own. */
+      if (playing && !play_t) { play_t = now | 1; g_cs_lock_ms = 10000; }
       was = playing; }   /* 0.218 */
     if (!playing) g_cs_skipwant = 0;
     if (playing && g_cs_autoskip) { g_cs_autoskip = 0; put("CUTSCENE: skipped (joined late)\r\n"); ((void(THISCALL *)(u32))0x0059E2A0u)(0x00647900u); playing = 0; }
@@ -11570,7 +12047,7 @@ static void sht_recv(void *buf, int len) {
    morale). Once per actor per scene (new ones every second); logged ("AITUNE"). Shooting / the rest unchanged. */
 static void aitune_tick(u32 now) {
     static u32 last, lsc, done[512], nd, nlog, lchk; static int kost;
-    static u32 ew[64], nw; static float el[64];
+    static u32 ew[64], nw; static float el[64]; static int uli;
     if (g_role != 0 || !g_scene_t || g_dark || g_reload_t) return;
     u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m || !rdf(m + 0xE4)) return;
     if (kost && now - last < 1000) {   /* 0.468 (user, test): mise08-kostel energy watch, every tick: each change logged */
@@ -11586,6 +12063,7 @@ static void aitune_tick(u32 now) {
     if (lsc != g_scene_t || now - lchk > 10000) {
         if (lsc != g_scene_t) { nd = 0; nw = 0; }
         lsc = g_scene_t; lchk = now; int was = kost; kost = 0;
+        uli = okp(find_frame_named("ulice1_end"), 0x50);   /* 0.579: mise02-ulicka */
         for (u32 i = 0; i < n && !kost; i++) { u32 fr = rdf(acts[i] + 0x68); if (rdf(acts[i] + 0x10) == 5 && okp(fr, 0x104)) { const char *nm = frame_name(fr); if (nm && !IsBadReadPtr(nm, 16) && lstrcmpiA(nm, "detector_vez01") == 0) kost = 1; } }
         (void)was;
     }
@@ -11610,7 +12088,9 @@ static void aitune_tick(u32 now) {
            0.467 set to 1.0 (copied to live at init only: no effect). Like the hard mode's HUMAN_SETPROPERTY (live = value
            x 0.01 x property, 0x47075C), one fixed rate for every enemy: live = its own property x 1.10 (the hard mode's
            most common value, 110). From the property each time: the same after a load / F3 (no compounding). */
-        if (pr[10] > 0.0f && pr[10] <= 2.0f) {
+        /* 0.579 (user): mise02-ulicka (after the taxi: the two chasers, one armed): the game's own aim, no x1.20 */
+        if (uli && pr[10] > 0.0f && pr[10] <= 2.0f) { float *lv = (float *)(a + 0x640); lv[10] = pr[10]; static u32 nl6; if (nl6++ < 5) { put("AITUNE: mise02-ulicka: \""); putsafe(frame_name(rdf(a + 0x68)), 16); put("\" keeps its own aim "); putf(pr[10]); put("\r\n"); } }
+        else if (pr[10] > 0.0f && pr[10] <= 2.0f) {
             float *lv = (float *)(a + 0x640), was_l = lv[10];
             lv[10] = pr[10] * 1.20f;   /* 0.543 (user): 1.10 -> 1.20 */
             if (nlog < 60) { put("AITUNE: \""); putsafe(frame_name(rdf(a + 0x68)), 16); put("\" live shooting "); putf(was_l); put(" -> "); putf(lv[10]); put(" (own "); putf(pr[10]); put(" x1.20)\r\n"); }
@@ -12301,6 +12781,68 @@ static void car_tick(u32 mission, u32 me) {
     }
     if (car && (u32)(ride + 1) != lastmode) { lastmode = (u32)(ride + 1); put(ride ? "CAR: riding with the peer\r\n" : "CAR: I drive\r\n"); }
     if (!car) lastmode = 0;
+    if (g_diag && car && !ride) {   /* 0.569 diag (as SA:COOP sends steer / gas / brake / handbrake): which car fields
+        follow my keys. Every 50 ms while I drive and the window is in front: steer = D/right - A/left, gas = W/up,
+        brake = S/down, handbrake = space; Pearson correlation with every float of the car (+0..+0x2200), every 20 s
+        the best 6 for each. */
+        static u32 lk, lkp, kcar, kn; static double ks[0x880], kss[0x880], ksy[4][0x880], ky[4], kyy[4];
+        if (car != kcar) { kcar = car; kn = 0; for (int q = 0; q < 4; q++) { ky[q] = kyy[q] = 0; for (u32 k = 0; k < 0x880; k++) ksy[q][k] = 0; } for (u32 k = 0; k < 0x880; k++) ks[k] = kss[k] = 0; }
+        int fg = g_game_hwnd && GetForegroundWindow() == g_game_hwnd && !chat_busy();
+        if (fg && now - lk >= 50 && okp(car, 0x2200)) { lk = now;
+            #define KD(v) ((GetAsyncKeyState(v) & 0x8000) ? 1.0 : 0.0)
+            double in[4]; in[0] = KD('D') + KD(0x27) - KD('A') - KD(0x25); if (in[0] > 1) in[0] = 1; if (in[0] < -1) in[0] = -1;
+            in[1] = KD('W') + KD(0x26); if (in[1] > 1) in[1] = 1; in[2] = KD('S') + KD(0x28); if (in[2] > 1) in[2] = 1; in[3] = KD(0x20);
+            #undef KD
+            kn++; for (int q = 0; q < 4; q++) { ky[q] += in[q]; kyy[q] += in[q] * in[q]; }
+            for (u32 k = 0; k < 0x880; k++) { float v = ((float *)car)[k]; double d = (v > -1e4f && v < 1e4f) ? v : 0; ks[k] += d; kss[k] += d * d; for (int q = 0; q < 4; q++) ksy[q][k] += d * in[q]; }
+        }
+        if (kn >= 300 && now - lkp > 20000) { lkp = now;
+            static const char *nm[4] = { "steer", "gas", "brake", "handbrake" };
+            for (int q = 0; q < 4; q++) {
+                double my = ky[q] / kn, vy = kyy[q] / kn - my * my;
+                put("KEYDIAG "); put(nm[q]); put(" ("); putn(kn); put(" samples, pressed in "); putn((u32)(int)(ky[q] < 0 ? -ky[q] : ky[q])); put("):");
+                if (vy < 1e-4) { put(" never pressed\r\n"); continue; }
+                static u8 used[0x880]; for (u32 k = 0; k < 0x880; k++) used[k] = 0;
+                for (int r = 0; r < 6; r++) { double best = 0; u32 bk = 0; double bc = 0;
+                    for (u32 k = 0; k < 0x880; k++) { if (used[k]) continue; double mx = ks[k] / kn, vx = kss[k] / kn - mx * mx; if (vx < 1e-8) continue;
+                        double c = (ksy[q][k] / kn - mx * my) / x87_sqrt((float)(vx * vy)); double a = c < 0 ? -c : c; if (a > best) { best = a; bk = k; bc = c; } }
+                    if (best <= 0) break; used[bk] = 1; put(" +"); putx(bk * 4); put("="); putf((float)bc); put("("); putf(((float *)car)[bk]); put(")"); }
+                put("\r\n");
+            }
+        }
+    }
+    if (g_diag && car && !ride) {   /* 0.563 diag: which car fields follow the steering: correlation with the yaw rate (car+0x490 y) */
+        static u32 ls, nsm, lp; static float sxy[0x880], sxx[0x880], syy; static u32 lcar;
+        if (car != lcar) { lcar = car; nsm = 0; syy = 0; for (u32 k = 0; k < 0x880; k++) sxy[k] = sxx[k] = 0; }
+        float spd = *(float *)(car + 0x60C);
+        if (now - ls >= 100 && spd > 3.0f) { ls = now;
+            float wy = ((float *)(car + 0x490))[1]; syy += wy * wy; nsm++;
+            for (u32 k = 0; k < 0x880; k++) { float v = ((float *)car)[k]; if (!(v > -4.0f && v < 4.0f)) v = 0; sxy[k] += v * wy; sxx[k] += v * v; }
+        }
+        if (nsm >= 200 && now - lp > 20000 && syy > 1.0f) { lp = now;
+            put("STEERDIAG after "); putn(nsm); put(" samples, best |corr| with the yaw rate:");
+            static u8 used[0x880]; for (u32 k = 0; k < 0x880; k++) used[k] = 0;
+            for (int r = 0; r < 14; r++) {
+                float best = 0; u32 bk = 0;
+                for (u32 k = 0; k < 0x880; k++) { if (used[k] || sxx[k] < 1e-4f) continue; float c = sxy[k] / x87_sqrt(sxx[k] * syy); if (c < 0) c = -c; if (c > best) { best = c; bk = k; } }
+                if (best <= 0) break; used[bk] = 1;
+                float c = sxy[bk] / x87_sqrt(sxx[bk] * syy);
+                put(" +"); putx(bk * 4); put("="); putf(c); put("("); putf(((float *)car)[bk]); put(")");
+            }
+            put("\r\n");
+        }
+    }
+    if (g_diag && car && !ride) {   /* 0.556 diag: which sim fields are the speed / turn speed (5x a second, the car I drive) */
+        static u32 lv; u32 vf = rdf(car + 0x68);
+        if (now - lv >= 200 && okp(vf, 0x130)) { lv = now;
+            float *P = (float *)(vf + 0x40), *Q = (float *)(vf + 0x9C);
+            put("VELDIAG t="); putn(now - g_t0); put(" p "); for (int k = 0; k < 3; k++) { putf(P[k]); put(" "); }
+            put("q "); for (int k = 0; k < 4; k++) { putf(Q[k]); put(" "); }
+            static const u32 vo[6] = { 0x2000, 0x490, 0x468, 0x4A8, 0x2E0, 0x40C };
+            for (int j = 0; j < 6; j++) { float *V = (float *)(car + vo[j]); put("| +"); putx(vo[j]); put(" "); for (int k = 0; k < 3; k++) { putf(V[k]); put(" "); } }
+            put("| spd "); putf(*(float *)(car + 0x60C)); put("\r\n");
+        }
+    }
     if (car && now - last >= 33) {
         last = now;
         u32 f = rdf(car + 0x68), tf = rdf(me + 0x68);
@@ -12309,6 +12851,8 @@ static void car_tick(u32 mission, u32 me) {
             for (int k = 0; k < 3; k++) c.pos[k] = ((float *)(f + 0x40))[k];
             for (int k = 0; k < 4; k++) c.rot[k] = ((float *)(f + 0x9C))[k];
             c.t = now; c.flags = ride ? 1 : 0; c.cflags = rdf(car + 0x18C); c.incar = my_in; c.seat = rdf(me + 0xAC);
+            for (int k = 0; k < 3; k++) { c.vel[k] = ((float *)(car + 0x2000))[k]; c.ang[k] = ((float *)(car + 0x490))[k]; }   /* 0.557 */
+            for (int k = 0; k < 7; k++) c.ctl[k] = *(float *)(car + k_ctl_off[k]);   /* 0.570 */
             for (int k = 0; k < 8; k++) c.use[k] = rdf(car + k_use_off[k]);
             c.loc[0] = c.loc[1] = c.loc[2] = 0;
             if (tf) {   /* my Tommy relative to the car, in the car's own axes (world matrix rows at +0x10/+0x20/+0x30) */
@@ -12320,7 +12864,7 @@ static void car_tick(u32 mission, u32 me) {
                 }
             }
             sendto(g_sock, &c, sizeof(c), 0, &g_peer, sizeof(g_peer));
-            if (!ride && now - g_st_last >= 33) { g_st_last = now; car_state_send(car, c.hash, c.epoch); }
+            if (!ride && now - g_st_last >= 250) { g_st_last = now; car_state_send(car, c.hash, c.epoch); }   /* 0.563: back to 0.560 (4x sent, loaded 1x a second while moving): 30x (0.562) and "on change" (0.561) were worse */
             g_st_car = car; g_st_hash = c.hash; g_st_out = 0;
             if (car != lastcar) { lastcar = car; put("CAR: in \""); putsafe(frame_name(f), 30); put("\"\r\n"); }
             g_car_tx++;
@@ -12338,7 +12882,7 @@ static void car_tick(u32 mission, u32 me) {
     for (int i = 0; i < 4; i++) {
         if (!g_rc[i].actor || now - g_rc[i].last_rx > 600) continue;
         if (g_rc[i].actor == g_send_car) continue;   /* I drive it: mine */
-        if (g_rc[i].st_rx && now - g_rc[i].st_rx < 400) continue;   /* full state: loaded below */
+        if (g_rc[i].st_rx && now - g_rc[i].st_rx < 1000) continue;   /* full state: loaded below */
         rc_apply(i, now);
         if (!g_rc[i].scanned) {
             float *w = (float *)(rdf(g_rc[i].actor + 0x68) + 0x40), dx = w[0] - g_rc[i].park[0], dz = w[2] - g_rc[i].park[2];
@@ -12352,8 +12896,42 @@ static void car_tick(u32 mission, u32 me) {
            state younger than 1 s is loaded */
         if (g_rc[i].actor && g_rc[i].st_new && g_rc[i].actor == g_send_car) { g_rc[i].st_new = 0; static u32 nl; if (nl++ < 10) put("CARS: the peer's old state of the car I drive dropped\r\n"); }
         if (g_rc[i].actor && g_rc[i].st_new && g_rc[i].actor != g_send_car && GetTickCount() - g_rc[i].st_rx > 1000) { g_rc[i].st_new = 0; static u32 nl2; if (nl2++ < 10) { put("CARS: the peer's state of \""); putsafe(frame_name(rdf(g_rc[i].actor + 0x68)), 24); put("\" is "); putn(GetTickCount() - g_rc[i].st_rx); put(" ms old: not loaded\r\n"); } }
-        if (g_rc[i].actor && g_rc[i].st_new && g_rc[i].actor != g_send_car) { g_rc[i].st_new = 0; car_state_load(i); }
+        if (g_rc[i].actor && g_rc[i].st_new && g_rc[i].actor != g_send_car) {
+            /* 0.559 (user: small stutters left): each full-state load resets the copy's wheels / suspension inside the
+               physics even with the place, turn and speeds kept: while it is moving (> 1 m/s by the MCV1 sample), a state
+               of the same size (no new damage part) is loaded at most once a second */
+            /* 0.561 (user: a "pit" every second with 0.560): while it moves, a state is loaded only when something in it
+               changed that the place stream does not carry: its size (a new damage part) or its car part (the last 0x7B
+               bytes: doors, lock, lights, engine...). Standing: as before. */
+            static u32 lastload[4], lastlen[4]; static u8 lastcp[4][0x7B];
+            float *sv = g_rc[i].sv; float sp2 = sv[0] * sv[0] + sv[1] * sv[1] + sv[2] * sv[2];
+            int moving = g_rc[i].s_rx && now - g_rc[i].s_rx < 300 && sp2 > 1.0f;
+            u32 ln = g_rc[i].st_len; u8 *cpn = ln >= 0x7B ? g_rc[i].st + ln - 0x7B : 0;
+            int same = cpn && ln == lastlen[i]; if (same) for (u32 k = 0; k < 0x7B; k++) if (cpn[k] != lastcp[i][k]) { same = 0; break; }
+            if (moving && g_rc[i].st_loads && (same || 1) && now - lastload[i] < 1000) { g_rc[i].st_new = 0; g_st_skip++; continue; }   /* 0.563: as 0.560 */
+            lastload[i] = now; lastlen[i] = ln; if (cpn) for (u32 k = 0; k < 0x7B; k++) lastcp[i][k] = cpn[k];
+            g_rc[i].st_new = 0; car_state_load(i);
+        }
     }
+    /* 0.561 (user): riding in the car the peer drives, no damage to me from a crash (a jolt here may be bigger than on
+       the driver's side): energy lost within 0.4 s of a jolt of the car (speed change > 4 m/s in one frame) is given
+       back. Shots still count (no jolt). */
+    {   static u32 jolt_t, prev_car; static float pv[3], pe;
+        u32 rc_ride = 0; for (int i = 0; i < 4; i++) if (car && g_rc[i].actor == car && car != g_send_car && now - g_rc[i].last_rx < 600) rc_ride = car;
+        if (rc_ride && me) {
+            float *cv = (float *)(car + 0x2000), en = *(float *)(me + 0x644);
+            if (prev_car == car) {
+                float dx = cv[0] - pv[0], dy = cv[1] - pv[1], dz = cv[2] - pv[2];
+                if (dx * dx + dy * dy + dz * dz > 16.0f) jolt_t = now | 1;
+                if (en < pe && pe > 0.0f && ((jolt_t && now - jolt_t < 400) || !g_hhit_t || now - g_hhit_t > 200)) {   /* 0.567: any loss but a shot */
+                    *(float *)(me + 0x644) = pe; en = pe;
+                    static u32 nl; if (nl++ < 20) { put("RIDE: crash damage to me in the peer's car given back (energy "); putf(pe); put(")\r\n"); }
+                }
+            }
+            prev_car = car; for (int k = 0; k < 3; k++) pv[k] = cv[k]; pe = en;
+        } else prev_car = 0;
+    }
+    {   static u32 lrv; if (g_diag && (g_rvc_n || g_rvc_tp) && now - lrv > 10000) { lrv = now; put("RVC: peer car corrected by speed "); putn(g_rvc_n); put(" frames, put in place "); putn(g_rvc_tp); put(", states skipped "); putn(g_st_skip); put("\r\n"); } }   /* 0.557 */
     for (int i = 0; i < 4; i++) {   /* the peer got out (stream stopped): put the car's simulation where the frame is and
                                        re-register its doors, once, as ACTOR_SETPOS (op 0x6D) does */
         if (g_rc[i].actor && g_rc[i].last_rx && now - g_rc[i].last_rx > 600 && !g_rc[i].final && (!g_rc[i].st_rx || now - g_rc[i].st_rx > 400)) {
@@ -13224,6 +13802,23 @@ static void car_recv(void *buf, int len) {
         }
     }
     float v[7] = {c->pos[0], c->pos[1], c->pos[2], c->rot[0], c->rot[1], c->rot[2], c->rot[3]};
+    for (int k = 0; k < 3; k++) { g_rc[slot].sp[k] = c->pos[k]; g_rc[slot].sv[k] = c->vel[k]; g_rc[slot].sa[k] = c->ang[k]; }   /* 0.557 */
+    for (int k = 0; k < 4; k++) g_rc[slot].sq[k] = c->rot[k];
+    if (!g_rc[slot].s_rx || now - g_rc[slot].s_rx > 600) rcb_clear(slot);   /* 0.560 */
+    g_rc[slot].s_rx = now; g_rc[slot].s_t = c->t;
+    g_rcb_push_st = c->ctl; rcb_push(slot, c->t, c->pos, c->rot, c->vel, c->ang); g_rcb_push_st = 0;
+    if (g_diag) {   /* 0.571 diag: how the driver's car packets arrive (gaps, late ones) */
+        static u32 la, n, gmax, g100, lp, old; static u32 lt;
+        if (la) { u32 g = now - la; if (g > gmax) gmax = g; if (g > 100) g100++; }
+        if (lt && (int)(c->t - lt) <= 0) old++; else lt = c->t;
+        la = now; n++;
+        if (now - lp > 10000) { lp = now; put("NETCAR: "); putn(n); put(" car packets in 10 s, biggest gap "); putn(gmax); put(" ms, gaps > 100 ms "); putn(g100); put(", late (older than one before) "); putn(old); put("\r\n"); n = gmax = g100 = old = 0; }
+    }
+    {   /* 0.558: the driver's clock (fastest arrival, +5 ms/s creep): the sample's real age, not its arrival */
+        int o = (int)(now - c->t);
+        if (!g_rvo_ok || o < g_rvo || o - g_rvo > 3000) { g_rvo = o; g_rvo_ok = 1; g_rvo_t = now; }
+        else if (now - g_rvo_t >= 200) { g_rvo += (int)((now - g_rvo_t) / 200); g_rvo_t = now; if (g_rvo > o) g_rvo = o; }
+    }
     if (!g_rc[slot].last_rx || now - g_rc[slot].last_rx > 600) { for (int k = 0; k < 7; k++) g_rc[slot].a[k] = v[k]; g_rc[slot].ta = now - 33; }
     else { u32 f = rdf(g_rc[slot].actor + 0x68); float cur[7]; for (int k = 0; k < 3; k++) cur[k] = ((float *)(f + 0x80))[k]; for (int k = 0; k < 4; k++) cur[3 + k] = ((float *)(f + 0x9C))[k]; for (int k = 0; k < 7; k++) g_rc[slot].a[k] = cur[k]; g_rc[slot].ta = g_rc[slot].tb; }
     for (int k = 0; k < 7; k++) g_rc[slot].b[k] = v[k];
@@ -13616,9 +14211,12 @@ static void phit_recv(void *buf, int len) {
     /* 0.306: the race (host authority, the client only waits): the host's race cars run over my proxy on the track
        (0.305: "racing_car12" killed the client standing by): no damage from them */
     { const char *hn = h->name; if (hn[0] == 'r' && hn[1] == 'a' && hn[2] == 'c' && hn[3] == 'i' && hn[4] == 'n' && hn[5] == 'g' && hn[6] == '_') { put(" -> a race car: ignored\r\n"); return; } }
+    if (h->a2 == 8) { put(" -> a car's impact (type 8): no damage to the client\r\n"); return; }   /* 0.568 */
     float before = *(float *)(me + 0x644);
+    g_phit_fwd = 1;
     ((u32(THISCALL *)(u32, u32, u32, u32, u32, u32, u32, u32, u32))vfn(me, 0x7C))(
         me, h->a2, (h->has & 1) ? (u32)h->v3 : 0, (h->has & 2) ? (u32)h->v4 : 0, h->a5, h->a6, 0, h->a8, (h->has & 4) ? (u32)h->v9 : 0);
+    g_phit_fwd = 0;
     put(" -> my energy "); putf(before); put(" -> "); putf(*(float *)(me + 0x644)); put("\r\n");
 }
 static void install_hit_hook(void) {
@@ -14947,7 +15545,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    put("coop_probe 0.553 pid="); putn(GetCurrentProcessId());
+    put("coop_probe 0.586 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);
