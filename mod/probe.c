@@ -609,8 +609,26 @@ static int g_send_ms = 16;
 #define MAX_BONES 96
 #define BONE_MAGIC 0x3242434Du /* "MCB2" */
 typedef struct { u32 h; float b[7]; } bone_entry;
-typedef struct { u32 magic, seq, count; bone_entry e[MAX_BONES]; } pkt_bones;
+typedef struct { u32 magic, seq, count, t; bone_entry e[MAX_BONES]; } pkt_bones;   /* 0.591: + t (the sender's high-resolution clock) */
 static bone_entry g_bones[MAX_BONES];
+static void lerp7(const float *a, const float *b, float t, float *out);
+static void lerp_bone(const float *a, const float *b, float t, float *out);
+/* 0.591 (as the enemies since 0.586/0.587): the other player's Tommy (puppet) from buffers of its place / turn (pkt_pos)
+   and of its bones (pkt_bones), both stamped with the sender's high-resolution clock, shown an adaptive delay back on
+   that clock, between two real samples. Was: the place moved over the last two arrivals' gap, the bones set as each
+   packet came. */
+#define PB_N 8
+typedef struct { u32 t; float v[7]; } ppo_snap;
+typedef struct { u32 t, n; bone_entry e[96]; } pbb_snap;
+static ppo_snap g_ppo[PB_N]; static u32 g_ppo_n, g_ppo_h;
+static pbb_snap g_pbb[PB_N]; static u32 g_pbb_n, g_pbb_h;
+static int g_pvo, g_pvo_ok; static u32 g_pvo_t;
+static sdl_t g_psd, g_bsd;
+static bone_entry g_bint[96]; static u32 g_bint_n; static int g_bint_ok;
+static void pup_off(int o, u32 hn) {
+    if (!g_pvo_ok || o < g_pvo || o - g_pvo > 3000) { g_pvo = o; g_pvo_ok = 1; g_pvo_t = hn; }
+    else if (hn - g_pvo_t >= 200) { g_pvo += (int)((hn - g_pvo_t) / 200); g_pvo_t = hn; if (g_pvo > o) g_pvo = o; }
+}
 static u32 g_bcount, g_bseq, g_brx, g_bapplied_seq, g_lastbsend;
 static int g_bones_on = 1, g_bone_ms = 33;
 static float g_bone_motion; /* sum of |change| of sent bone rotations, for the log */
@@ -1747,7 +1765,7 @@ static void net_init(void) {
 static void net_tick(u32 now, float *pos, float *rot, const char *sector) {
     if (g_sock == 0xFFFFFFFFu) return;
     if (pos && now - g_lastsend >= (u32)g_send_ms) { /* default ~60 Hz */
-        pkt_pos p = {NET_MAGIC, ++g_seq, now - g_t0, pos[0], pos[1], pos[2], {1, 0, 0, 0}};
+        pkt_pos p = {NET_MAGIC, ++g_seq, hrms(), pos[0], pos[1], pos[2], {1, 0, 0, 0}};   /* 0.591: t = the high-resolution clock */
         if (rot) { p.q[0] = rot[0]; p.q[1] = rot[1]; p.q[2] = rot[2]; p.q[3] = rot[3]; }
         for (int k = 0; k < 32; k++) p.sector[k] = 0;
         for (int k = 0; sector && k < 31 && sector[k]; k++) p.sector[k] = sector[k];
@@ -1869,6 +1887,16 @@ static void net_rx(u32 now) {
         g_ib[0] = pp->x; g_ib[1] = pp->y; g_ib[2] = pp->z;
         for (int k = 0; k < 4; k++) g_ib[3 + k] = pp->q[k];
         g_ta = g_tb; g_tb = now; g_isnaps++;
+        {   /* 0.591: into the buffer */
+            u32 hn = hrms(); int o = (int)(hn - pp->t); pup_off(o, hn);
+            ppo_snap *l = g_ppo_n ? &g_ppo[(g_ppo_h + PB_N - 1) % PB_N] : 0;
+            if (l && (int)(pp->t - l->t) > 2000) { g_ppo_n = 0; l = 0; }
+            if (!l || (int)(pp->t - l->t) > 0) {
+                ppo_snap *d = &g_ppo[g_ppo_h]; d->t = pp->t; for (int k = 0; k < 7; k++) d->v[k] = g_ib[k];
+                g_ppo_h = (g_ppo_h + 1) % PB_N; if (g_ppo_n < PB_N) g_ppo_n++;
+                sdl_push(&g_psd, pp->t, o, g_pvo);
+            }
+        }
     }
 }
 
@@ -2019,6 +2047,46 @@ static void puppet_tick(u32 mission, u32 player) {
         }
         float v[7];
         for (int k = 0; k < 7; k++) v[k] = g_ia[k] + (g_ib[k] - g_ia[k]) * alpha;
+        int pbuf = 0;   /* 0.591: from the buffers */
+        g_bint_ok = 0;
+        if (g_ppo_n && g_pvo_ok) {
+            u32 hn = hrms(); float fr = g_hrf;
+            #define PP_AT(j) (&g_ppo[(g_ppo_h + PB_N - g_ppo_n + (j)) % PB_N])
+            #define PB_AT(j) (&g_pbb[(g_pbb_h + PB_N - g_pbb_n + (j)) % PB_N])
+            int u1 = (int)(hn - (u32)g_pvo - (u32)g_psd.d - PP_AT(g_ppo_n - 1)->t) > 0;
+            int u2 = g_pbb_n ? (int)(hn - (u32)g_pvo - (u32)g_bsd.d - PB_AT(g_pbb_n - 1)->t) > 0 : 0;
+            u32 d1 = sdl_delay(&g_psd, hn, u1), d2 = g_pbb_n ? sdl_delay(&g_bsd, hn, u2) : 0, dl = d1 > d2 ? d1 : d2;
+            u32 rt = hn - (u32)g_pvo - dl;
+            u32 n = g_ppo_n; ppo_snap *o0 = PP_AT(0), *nw = PP_AT(n - 1);
+            if ((int)(rt - o0->t) <= 0) for (int k = 0; k < 7; k++) v[k] = o0->v[k];
+            else if ((int)(rt - nw->t) >= 0) {
+                for (int k = 0; k < 7; k++) v[k] = nw->v[k];
+                if (n >= 2) { ppo_snap *pv = PP_AT(n - 2); int st = (int)(nw->t - pv->t), ah = (int)(rt - nw->t); if (ah > 150) ah = 150;
+                    if (st > 0 && st < 600) { float f2 = ((float)ah + fr) / (float)st; for (int k = 0; k < 3; k++) v[k] = nw->v[k] + (nw->v[k] - pv->v[k]) * f2; } }
+            } else for (u32 j = 0; j + 1 < n; j++) { ppo_snap *x = PP_AT(j), *y = PP_AT(j + 1);
+                if ((int)(rt - y->t) <= 0) { float u = ((float)(int)(rt - x->t) + fr) / (float)(int)(y->t - x->t); if (u > 1.0f) u = 1.0f; lerp7(x->v, y->v, u, v); break; } }
+            /* the bones at the same time */
+            u32 m = g_pbb_n;
+            if (m) {
+                pbb_snap *ba = PB_AT(0), *bb = ba; float bu = 0;
+                if ((int)(rt - PB_AT(0)->t) <= 0) { ba = bb = PB_AT(0); }
+                else if ((int)(rt - PB_AT(m - 1)->t) >= 0) { ba = bb = PB_AT(m - 1); }
+                else for (u32 j = 0; j + 1 < m; j++) { pbb_snap *x = PB_AT(j), *y = PB_AT(j + 1); if ((int)(rt - y->t) <= 0) { ba = x; bb = y; bu = ((float)(int)(rt - x->t) + fr) / (float)(int)(y->t - x->t); if (bu > 1.0f) bu = 1.0f; break; } }
+                g_bint_n = bb->n;
+                for (u32 i = 0; i < bb->n; i++) {
+                    g_bint[i].h = bb->e[i].h;
+                    const float *av = 0;
+                    if (ba != bb) { if (i < ba->n && ba->e[i].h == bb->e[i].h) av = ba->e[i].b; else for (u32 q = 0; q < ba->n; q++) if (ba->e[q].h == bb->e[i].h) { av = ba->e[q].b; break; } }
+                    if (av) lerp_bone(av, bb->e[i].b, bu, g_bint[i].b); else for (int k = 0; k < 7; k++) g_bint[i].b[k] = bb->e[i].b[k];
+                }
+                g_bint_ok = 1;
+            }
+            #undef PP_AT
+            #undef PB_AT
+            pbuf = 1;
+        }
+        if (pbuf) { float n2 = v[3] * v[3] + v[4] * v[4] + v[5] * v[5] + v[6] * v[6]; if (n2 > 0.000001f && g_rotate) ((frame_set_rot_t)FN_SET_ROT)(g_puppet, v + 3); }
+        else {
         /* quaternion: take the short way, then normalise (nlerp) */
         float dot = g_ia[3] * g_ib[3] + g_ia[4] * g_ib[4] + g_ia[5] * g_ib[5] + g_ia[6] * g_ib[6];
         if (dot < 0.0f) for (int k = 0; k < 4; k++) v[3 + k] = g_ia[3 + k] - (g_ib[3 + k] + g_ia[3 + k]) * alpha;
@@ -2028,6 +2096,7 @@ static void puppet_tick(u32 mission, u32 player) {
             for (int k = 3; k < 7; k++) v[k] *= r;
             if (g_rotate) ((frame_set_rot_t)FN_SET_ROT)(g_puppet, v + 3);
         }
+        }   /* 0.591: the old way */
         if (g_rsector[0] && lstrcmpiA(g_rsector, g_puppet_sector) != 0) {
             u32 g = rd(0x0063788Cu), scene = g ? rd(g + 0x10) : 0;
             u32 sec = scene ? ((u32(WINAPI *)(u32, const char *, u32))vfn(scene, 0x58))(scene, g_rsector, 0x4FFFF) : 0;
@@ -2184,32 +2253,44 @@ static void bones_send(u32 now, u32 src) {
     g_lastbsend = now;
     u32 list[MAX_BONES], n = 0;
     collect_bones(src, list, &n, 0);
-    g_bpkt.magic = BONE_MAGIC; g_bpkt.seq++; g_bpkt.count = n;
+    g_bpkt.magic = BONE_MAGIC; g_bpkt.seq++; g_bpkt.count = n; g_bpkt.t = hrms();
     for (u32 i = 0; i < n; i++) {
         float *q = (float *)(list[i] + 0x9C), *p = (float *)(list[i] + 0x80);
         g_bpkt.e[i].h = bone_hash(list[i]);
         for (int k = 0; k < 4; k++) { g_bpkt.e[i].b[k] = q[k]; g_bone_motion += fabsf_(q[k] - g_prev_sent[i][k]); g_prev_sent[i][k] = q[k]; }
         g_bpkt.e[i].b[4] = p[0]; g_bpkt.e[i].b[5] = p[1]; g_bpkt.e[i].b[6] = p[2];
     }
-    sendto(g_sock, &g_bpkt, (int)(12 + n * sizeof(bone_entry)), 0, &g_peer, sizeof(g_peer));
+    sendto(g_sock, &g_bpkt, (int)(16 + n * sizeof(bone_entry)), 0, &g_peer, sizeof(g_peer));
 }
 static void bones_recv(void *buf, int len) {
     pkt_bones *p = (pkt_bones *)buf;
-    if (len < 12 || p->magic != BONE_MAGIC || p->count > MAX_BONES || len != (int)(12 + p->count * sizeof(bone_entry))) return;
+    if (len < 16 || p->magic != BONE_MAGIC || p->count > MAX_BONES || len != (int)(16 + p->count * sizeof(bone_entry))) return;
     if (p->seq <= g_bseq) return;
     g_bseq = p->seq; g_bcount = p->count; g_brx++;
     for (u32 i = 0; i < p->count; i++) g_bones[i] = p->e[i];
+    {   /* 0.591: into the buffer */
+        u32 hn = hrms(); int o = (int)(hn - p->t); pup_off(o, hn);
+        u32 nb = g_pbb_n; pbb_snap *l = nb ? &g_pbb[(g_pbb_h + PB_N - 1) % PB_N] : 0;
+        if (l && (int)(p->t - l->t) > 2000) { g_pbb_n = 0; l = 0; }
+        if (!l || (int)(p->t - l->t) > 0) {
+            pbb_snap *d = &g_pbb[g_pbb_h]; d->t = p->t; d->n = p->count; for (u32 i = 0; i < p->count; i++) d->e[i] = p->e[i];
+            g_pbb_h = (g_pbb_h + 1) % PB_N; if (g_pbb_n < PB_N) g_pbb_n++;
+            sdl_push(&g_bsd, p->t, o, g_pvo);
+        }
+    }
 }
 /* apply by bone name: extra frames on either side (weapons, attachments) are simply ignored */
 static void bones_apply(void) {
-    if (!g_bones_on || !g_puppet || g_bseq == g_bapplied_seq || !g_pbcount) return;
+    if (!g_bones_on || !g_puppet || !g_pbcount) return;
+    if (!g_bint_ok && g_bseq == g_bapplied_seq) return;   /* 0.591: the interpolated set is applied every time */
     g_bapplied_seq = g_bseq;
     u32 matched = 0;
-    for (u32 i = 0; i < g_bcount; i++) {
+    bone_entry *src = g_bint_ok ? g_bint : g_bones; u32 cnt = g_bint_ok ? g_bint_n : g_bcount;
+    for (u32 i = 0; i < cnt; i++) {
         for (u32 j = 0; j < g_pbcount; j++) {
-            if (g_pbhash[j] != g_bones[i].h) continue;
-            ((frame_set_rot_t)FN_SET_ROT)(g_pbones[j], g_bones[i].b);
-            ((frame_set_pos_t)FN_SET_POS)(g_pbones[j], g_bones[i].b + 4);
+            if (g_pbhash[j] != src[i].h) continue;
+            ((frame_set_rot_t)FN_SET_ROT)(g_pbones[j], src[i].b);
+            ((frame_set_pos_t)FN_SET_POS)(g_pbones[j], src[i].b + 4);
             matched++;
             break;
         }
@@ -2703,7 +2784,6 @@ static npc_slot g_nc[NPC_CACHE];
 typedef struct { u32 t; float p[7]; float b[ACT_BONES][7]; } nb_snap;
 static nb_snap g_nb[NPC_CACHE][NB_N]; static u32 g_nb_n[NPC_CACHE], g_nb_h[NPC_CACHE], g_nb_key[NPC_CACHE], g_nb_iv[NPC_CACHE];
 static int g_nvo, g_nvo_ok; static u32 g_nvo_t; static sdl_t g_nsd[NPC_CACHE];   /* 0.587 */
-static float g_nb_cr[3]; static int g_nb_cr_ok;   /* 0.589: the Catmull-Rom place of the NPC being shown */
 static u32 g_nc_n, g_nc_built, g_nc_mission;
 static void npc_cache_build(u32 now, u32 mission, u32 player) {
     u32 acts[512], n = npc_list(mission, acts, 512);
@@ -3539,7 +3619,7 @@ static void npc_apply_all(u32 now) {
         float v[7];
         lerp7(c->a, c->b, t, v);
         /* 0.586: from the buffer, on the host's clock */
-        nb_snap *ba = 0, *bb = 0; float bt = 0; g_nb_cr_ok = 0;
+        nb_snap *ba = 0, *bb = 0; float bt = 0;
         {   u32 si = (u32)(c - g_nc), n = si < NPC_CACHE && g_nb_key[si] == c->namehash ? g_nb_n[si] : 0;
             if (n && g_nvo_ok) {
                 #define NB_AT(j) (&g_nb[si][(g_nb_h[si] + NB_N - n + (j)) % NB_N])
@@ -3555,24 +3635,11 @@ static void npc_apply_all(u32 now) {
                         nb_snap *pv = NB_AT(n - 2); int st = (int)(nw->t - pv->t), ah = (int)(rt - nw->t); if (ah > 150) ah = 150;
                         if (st > 0 && st < 600) { ba = pv; bb = nw; bt = 1.0f + (float)ah / (float)st; }
                     }
-                } else for (u32 j = 0; j + 1 < n; j++) { nb_snap *x = NB_AT(j), *y = NB_AT(j + 1); if ((int)(rt - y->t) <= 0) { ba = x; bb = y; bt = ((float)(int)(rt - x->t) + fr) / (float)(int)(y->t - x->t); if (bt > 1.0f) bt = 1.0f;
-                    /* 0.589: the place on a Catmull-Rom curve (the slopes from the neighbour samples), spans up to 300 ms */
-                    float spn = (float)(int)(y->t - x->t);
-                    if (spn > 0 && spn <= 300.0f) {
-                        nb_snap *w0 = j > 0 ? NB_AT(j - 1) : x, *z0 = j + 2 < n ? NB_AT(j + 2) : y;
-                        float dw = (float)(int)(y->t - w0->t), dz = (float)(int)(z0->t - x->t), u = bt, u2 = u * u, u3 = u2 * u;
-                        float h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
-                        if (dw > 0 && dz > 0 && dw < 900.0f && dz < 900.0f) {
-                            for (int k = 0; k < 3; k++) { float mx = (y->p[k] - w0->p[k]) / dw * spn, my = (z0->p[k] - x->p[k]) / dz * spn;
-                                g_nb_cr[k] = h00 * x->p[k] + h10 * mx + h01 * y->p[k] + h11 * my; }
-                            g_nb_cr_ok = 1;
-                        }
-                    }
-                    break; } }
+                } else for (u32 j = 0; j + 1 < n; j++) { nb_snap *x = NB_AT(j), *y = NB_AT(j + 1); if ((int)(rt - y->t) <= 0) { ba = x; bb = y; bt = ((float)(int)(rt - x->t) + fr) / (float)(int)(y->t - x->t); if (bt > 1.0f) bt = 1.0f; break; } }
                 #undef NB_AT
                 if (ba) {
                     if (bt > 1.0f) { for (int k = 0; k < 3; k++) v[k] = ba->p[k] + (bb->p[k] - ba->p[k]) * bt; for (int k = 3; k < 7; k++) v[k] = bb->p[k]; }
-                    else { lerp7(ba->p, bb->p, bt, v); if (g_nb_cr_ok) for (int k = 0; k < 3; k++) v[k] = g_nb_cr[k]; }
+                    else lerp7(ba->p, bb->p, bt, v);
                 }
             }
         }
@@ -5231,7 +5298,6 @@ typedef struct { u32 t; float p[3], q[4], v[3], w[3], st[7]; } rcb_s;
 static const float *g_rcb_push_st; static float g_rcb_st[7]; static int g_rcb_ok;   /* 0.566: steering in / out (beside the calls) */
 static rcb_s g_rcb[32][RCB_N]; static u32 g_rcb_n[32], g_rcb_h[32];   /* 0.581: 0-3 the peer's cars, 8-31 the streamed police cars */
 static sdl_t g_rsd[32];   /* 0.587: render delay per buffer */
-static float g_rcb_disp[3];   /* 0.589: the place to show (Catmull-Rom through the samples' places; else = the sample's) */
 static void rcb_clear(int i) { g_rcb_n[i] = 0; g_rcb_h[i] = 0; g_rsd[i].last_t = 0; }
 static void rcb_push(int i, u32 t, const float *p, const float *q, const float *v, const float *w) {
     if (g_rcb_n[i]) { rcb_s *l = &g_rcb[i][(g_rcb_h[i] + RCB_N - 1) % RCB_N]; if ((int)(t - l->t) <= 0) return; }
@@ -5253,7 +5319,7 @@ static int rcb_sample(int i, u32 rt, float *out7, float *ov, float *ow) {
     rcb_s *o = RCB_AT(0);
     if ((int)(rt - o->t) <= 0 || n == 1) {
         for (int k = 0; k < 3; k++) { out7[k] = o->p[k]; ov[k] = o->v[k]; ow[k] = o->w[k]; } for (int k = 0; k < 4; k++) out7[3 + k] = o->q[k];
-        for (int k = 0; k < 7; k++) g_rcb_st[k] = o->st[k]; for (int k = 0; k < 3; k++) g_rcb_disp[k] = out7[k]; return 1;
+        for (int k = 0; k < 7; k++) g_rcb_st[k] = o->st[k]; return 1;
     }
     for (u32 j = 0; j + 1 < n; j++) {
         rcb_s *a = RCB_AT(j), *b = RCB_AT(j + 1);
@@ -5262,19 +5328,6 @@ static int rcb_sample(int i, u32 rt, float *out7, float *ov, float *ow) {
             float A[7], B[7]; for (int k = 0; k < 3; k++) { A[k] = a->p[k]; B[k] = b->p[k]; } for (int k = 0; k < 4; k++) { A[3 + k] = a->q[k]; B[3 + k] = b->q[k]; }
             lerp7(A, B, u, out7);
             for (int k = 0; k < 3; k++) { ov[k] = a->v[k] + (b->v[k] - a->v[k]) * u; ow[k] = a->w[k] + (b->w[k] - a->w[k]) * u; }
-            /* 0.589 (the method of MafiaHub's Mafia Online, as a curve through the places only: 0.588's Hermite with the
-               sent speeds wiggled, the speeds and places of a Mafia car do not match closely): the shown place on a
-               Catmull-Rom curve, the slopes from the neighbour samples, spans <= 300 ms; the correction keeps the line */
-            for (int k = 0; k < 3; k++) g_rcb_disp[k] = out7[k];
-            {   float spn = (float)(int)(b->t - a->t);
-                if (spn > 0 && spn <= 300.0f) {
-                    rcb_s *w0 = j > 0 ? RCB_AT(j - 1) : a, *z0 = j + 2 < n ? RCB_AT(j + 2) : b;
-                    float dw = (float)(int)(b->t - w0->t), dz = (float)(int)(z0->t - a->t), u2 = u * u, u3 = u2 * u;
-                    float h00 = 2 * u3 - 3 * u2 + 1, h10 = u3 - 2 * u2 + u, h01 = -2 * u3 + 3 * u2, h11 = u3 - u2;
-                    if (dw > 0 && dz > 0 && dw < 900.0f && dz < 900.0f)
-                        for (int k = 0; k < 3; k++) { float mx = (b->p[k] - w0->p[k]) / dw * spn, my = (z0->p[k] - a->p[k]) / dz * spn; g_rcb_disp[k] = h00 * a->p[k] + h10 * mx + h01 * b->p[k] + h11 * my; }
-                }
-            }
             for (int k = 0; k < 7; k++) g_rcb_st[k] = a->st[k] + (b->st[k] - a->st[k]) * u;
             return 1;
         }
@@ -5283,7 +5336,7 @@ static int rcb_sample(int i, u32 rt, float *out7, float *ov, float *ow) {
     float age = ((float)ah + g_rt_frac) / 1000.0f;
     for (int k = 0; k < 3; k++) { out7[k] = b->p[k] + b->v[k] * age; ov[k] = b->v[k]; ow[k] = b->w[k]; }
     quat_turned(b->q, b->w, age, out7 + 3);
-    for (int k = 0; k < 7; k++) g_rcb_st[k] = b->st[k]; for (int k = 0; k < 3; k++) g_rcb_disp[k] = out7[k];
+    for (int k = 0; k < 7; k++) g_rcb_st[k] = b->st[k];
     #undef RCB_AT
     return 1;
 }
@@ -5329,8 +5382,6 @@ static void rc_ctl_apply(int i, u32 car, int after) {
     (void)i;
 }
 static void veh_correct(int i, u32 car, u32 dt, u32 now, u32 s_rx, int vo_ok, int vo);
-static float g_vk_pose[7]; static int g_vk_ok;   /* 0.589: the pose to show this frame (place on the curve, turn) */
-static int car_contact(u32 car, const float *p);
 static void rc_vel_correct(int i, u32 car, u32 dt, u32 now) { veh_correct(i, car, dt, now, g_rc[i].s_rx, g_rvo_ok, g_rvo); }
 /* 0.581: the correction of a streamed car by its buffer i (the peer's cars 0-3, the police cars 8-31); s_rx = its last
    sample's arrival, vo = the sender's clock offset */
@@ -5344,7 +5395,6 @@ static void veh_correct(int i, u32 car, u32 dt, u32 now, u32 s_rx, int vo_ok, in
     u32 rt = rcb_rt(i, vo);   /* 0.560: as the traffic; 0.587: high-resolution clock, adaptive delay */
     float tq[7], tv[3], tw[3];
     if (!rcb_sample(i, rt, tq, tv, tw)) return;
-    for (int k = 0; k < 3; k++) g_vk_pose[k] = g_rcb_disp[k]; for (int k = 0; k < 4; k++) g_vk_pose[3 + k] = tq[3 + k]; g_vk_ok = 1;   /* 0.589 */
     /* 0.566 (user: straight is smooth with 0.565, bends still slip / jerk; LOADJERK: the turn jerks right after a load,
        STEERDIAG: +0x698 / +0x694 follow the yaw rate): the driver's steering on the same timeline, every Update, so the
        copy's own physics turns as the driver's did between loads */
@@ -5410,28 +5460,9 @@ static void THISCALL car_update(u32 self, u32 dt) {
     for (int i = 0; i < 4; i++) if (g_rc[i].actor == self && self != g_send_car && ((g_rc[i].last_rx && now - g_rc[i].last_rx < 600) || (g_rc[i].st_rx && now - g_rc[i].st_rx < 1000))) {
         /* 0.72: with the full state stream (MCV2) the game's own Update runs: it carries the car between loads
            (velocities included), and keeps its collision and shadow */
-        if (g_rc[i].st_rx && now - g_rc[i].st_rx < 1000) { if (g_diag) rc_jerk(i, self, dt, now); g_rcb_ok = 0; g_vk_ok = 0; rc_vel_correct(i, self, dt, now);
+        if (g_rc[i].st_rx && now - g_rc[i].st_rx < 1000) { if (g_diag) rc_jerk(i, self, dt, now); g_rcb_ok = 0; rc_vel_correct(i, self, dt, now);
             ((void(THISCALL *)(u32, u32))g_car_upd_orig)(self, dt);
             if (g_rcb_ok) rc_ctl_apply(i, self, 1);   /* 0.570: again after the step (wheels, brake lights) */
-            /* 0.589 (the method of MafiaHub's Mafia Online: "blending with native physics read as judder"): with no other
-               car near (12 m, held 1.5 s), the frame shown is the buffered pose itself, written after the game's Update;
-               the physics underneath still runs with the correction (wheels, sound, collision stay), only its small
-               wobble is not shown. Near another car the physics pose is shown, so a crash looks right. */
-            if (g_vk_ok) {
-                static u32 contact_t[4], nk, np, lp;
-                u32 f = rdf(self + 0x68);
-                if (okp(f, 0x130)) {
-                    float *w = (float *)(f + 0x40), *q = (float *)(f + 0x9C), dx = w[0] - g_vk_pose[0], dy = w[1] - g_vk_pose[1], dz = w[2] - g_vk_pose[2];
-                    float dot = q[0] * g_vk_pose[3] + q[1] * g_vk_pose[4] + q[2] * g_vk_pose[5] + q[3] * g_vk_pose[6]; if (dot < 0) dot = -dot;
-                    if (car_contact(self, w)) contact_t[i] = now | 1;
-                    int near = contact_t[i] && now - contact_t[i] < 1500;
-                    if (!near && dx * dx + dy * dy + dz * dz < 4.0f && dot > 0.985f) {
-                        ((frame_set_rot_t)FN_SET_ROT)(f, g_vk_pose + 3); ((frame_set_pos_t)FN_SET_POS)(f, g_vk_pose); ((frame_update_t)vfn(f, 0x18))(f);
-                        nk++;
-                    } else np++;
-                    if (g_diag && now - lp > 10000 && nk + np) { lp = now; put("KINCAR: shown from the buffer "); putn(nk); put(" frames, physics shown "); putn(np); put(" (another car near / off)\r\n"); nk = np = 0; }
-                }
-            }
             return; }   /* 0.557: 4 states a second now */
         return;
     }
@@ -6864,7 +6895,6 @@ static void rbc_smooth(u32 now) {
         u32 f = rdf(car + 0x68); if (!okp(f, 0x130) || !(rdf(f + 0xAC) & 1)) continue;
         float tq[7], tv[3], tw[3];
         if (!rcb_sample(8 + i, rcb_rt(8 + i, g_bvo), tq, tv, tw)) continue;   /* 0.587 */
-        for (int k = 0; k < 3; k++) tq[k] = g_rcb_disp[k];   /* 0.589: the place on the curve */
         float *w = (float *)(f + 0x40), *q = (float *)(f + 0x9C), dx = w[0] - tq[0], dy = w[1] - tq[1], dz = w[2] - tq[2];
         float dot = q[0] * tq[3] + q[1] * tq[4] + q[2] * tq[5] + q[3] * tq[6]; if (dot < 0) dot = -dot;
         if (dx * dx + dy * dy + dz * dz < 0.0001f && dot > 0.99999f) continue;
@@ -6884,19 +6914,6 @@ static void rbc_smooth(u32 now) {
         if (dx * dx + dz * dz < 0.0004f) continue;
         rbc_place(car, p, g_rbs_q[i]);
     }
-}
-static int car_contact(u32 car, const float *p) {   /* 0.589: another car within 12 m (traffic copies, police, my own, AI cars) */
-    u32 list[64]; u32 n = 0;
-    for (int k = 0; k < 16 && n < 64; k++) if (g_trf_cars[k]) list[n++] = g_trf_cars[k];
-    for (int k = 0; k < 24 && n < 64; k++) if (g_rbm_h[k] && g_rbm_car[k]) list[n++] = g_rbm_car[k];
-    if (g_send_car && n < 64) list[n++] = g_send_car;
-    {   u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0, mc = me ? rdf(me + 0x98) : 0; if (mc && mc != car && n < 64) list[n++] = mc; }
-    for (u32 k = 0; k < n; k++) {
-        u32 c = list[k]; if (c == car || !okp(c, 0x80)) continue; u32 f = rdf(c + 0x68); if (!okp(f, 0x50)) continue;
-        float *w = (float *)(f + 0x40), dx = w[0] - p[0], dy = w[1] - p[1], dz = w[2] - p[2];
-        if (dx * dx + dy * dy + dz * dz < 144.0f) return 1;
-    }
-    return 0;
 }
 static int rbc_update_hook(u32 self, u32 dt, u32 now) {   /* 0.581 */
     if (g_role != 1) return 0;
@@ -15657,7 +15674,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    hrms(); put("coop_probe 0.589 pid="); putn(GetCurrentProcessId());
+    hrms(); put("coop_probe 0.591 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);
