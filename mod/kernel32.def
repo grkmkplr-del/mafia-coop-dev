@@ -34,3 +34,5 @@ EXPORTS
   SuspendThread@4
   GetThreadContext@8
   ResumeThread@4
+  QueryPerformanceFrequency@4
+  QueryPerformanceCounter@4
