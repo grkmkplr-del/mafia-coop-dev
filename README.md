@@ -1,6 +1,6 @@
 # Mafia: The City of Lost Heaven: Co-op
 
-> 🔒 **Private development repository.** This code is not published yet. See [License](#license).
+> **Source code of the Mafia co-op mod.** Project page and player-facing patch notes: [grkmkplr-del/mafia-coop](https://github.com/grkmkplr-del/mafia-coop).
 
 A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays the story as Tommy and runs every mission script. The second player joins the same mission and sees the same world, the same NPCs, cars and police, and can fight, drive and ride along.
 
@@ -88,8 +88,8 @@ The release package includes Ultimate ASI Loader (dinput8.dll) and the optional 
 
 ## License
 
-© 2026 Görkem Köprülü. **All rights reserved.**
+[MIT](LICENSE) © 2026 Görkem Köprülü. You may use, change and share the code; keep the copyright notice and the license with it.
 
-This repository is private. Until the author publishes it, no part of it may be copied, used, redistributed or released under another name. The planned license at public release is MIT.
+The third-party files in the release package (`mafia-coop/dinput8.dll`, Ultimate ASI Loader; `mafia-coop/scripts/Mafia.WidescreenFix.*`, Widescreen Fixes Pack) keep their own authors and licenses.
 
 *Not affiliated with 2K Games, Illusion Softworks or Hangar 13. Mafia is a trademark of its respective owners. No game files are included.*
