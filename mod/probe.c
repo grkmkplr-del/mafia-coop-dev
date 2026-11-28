@@ -136,7 +136,6 @@ IMP int WINAPI recvfrom(u32, void *, int, int, void *, int *);
 IMP int WINAPI ioctlsocket(u32, long, u32 *);
 IMP int WINAPI setsockopt(u32, int, int, const void *, int);
 IMP int WINAPI closesocket(u32);
-IMP BOOL WINAPI CreateProcessA(const char *, char *, void *, void *, BOOL, u32, void *, const char *, void *, void *);   /* 0.594 */
 IMP int WINAPI connect(u32, const void *, int);   /* 0.548: UPnP */
 IMP int WINAPI send(u32, const void *, int, int);
 IMP int WINAPI recv(u32, void *, int, int);
@@ -898,7 +897,7 @@ static void tick(void) {
         if (m && p && g_role == 1) guard_lock_tick(p, now);   /* 0.408 */
         rbc_smooth(now);   /* 0.407 */
         if (m && p && g_role == 0) host_retry_key(now, m, p);   /* 0.237 */
-        if (m && p && g_role >= 0) bar_tp_key(now, m, p);   /* 0.245 */
+        if (0 && m && p && g_role >= 0) bar_tp_key(now, m, p);   /* 0.245; 0.601 (user): F9 teleport off */
         if (m && p && g_role >= 0) taxi_tick(now, m, p);   /* 0.575 */
         if (m && p) cs_follow_tp(now, p);   /* 0.250 */
         if (m && p && g_role >= 0) host_tp_key(now, m, p);   /* 0.253 (0.254: host too, to the client) */
@@ -1767,13 +1766,6 @@ static volatile u32 g_png_rx_max, g_png_rx_n; static volatile float g_png_rtt, g
 /* 0.592 (user): the other player gone (nothing for 10 s, even the lobby thread's packets): a message, no reconnect into
    the running game; everything from the other side is dropped until the main menu, where the lobby is open again. */
 static volatile u32 g_link_dead, g_link_dead_t; static sockaddr_in g_link_peer;
-/* 0.594 (user, SA:COOP's way): the host's game starts coop-server.exe (next to this file, hidden) on the lobby port and
-   talks to it on 127.0.0.1; the server hands every packet on to the other player. The client is unchanged (host IP +
-   port). The host's own socket takes any free port. No answer from the server in 3 s: the host takes the port itself
-   as before. coop.ini server=0 turns the server off. */
-#define SRV_MAGIC 0x31565253u /* "SRV1" */
-typedef struct { u32 magic, kind, port, ver; } pkt_srv;   /* kind 0 the host's hello, 1 the server's answer */
-static volatile u32 g_srv_on, g_srv_ack; static sockaddr_in g_srv;   /* 0.595: g_srv_ack: the answer, also when another thread read it */
 static void png_recv(const void *buf, int n) {
     const pkt_png *pk = (const pkt_png *)buf;
     if (n != (int)sizeof(pkt_png) || g_link_dead) return;
@@ -1805,49 +1797,6 @@ typedef struct { u32 magic, seq, t; float x, y, z; float q[4]; char sector[32]; 
 
 static unsigned short hton16(unsigned short v) { return (unsigned short)((v >> 8) | (v << 8)); }
 
-static int srv_start(void) {   /* 0.594: g_sock bound to a free port; start the server and wait for its answer */
-    char dir[300], exe[330], cmd[420]; u32 n = 0, j = 0;
-    while (g_ini[n] && n < 290) { dir[n] = g_ini[n]; n++; }
-    while (n && dir[n - 1] != '\\' && dir[n - 1] != '/') n--;
-    dir[n] = 0;
-    for (j = 0; j < n; j++) exe[j] = dir[j];
-    { const char *f = "coop-server.exe"; while (*f) exe[j++] = *f++; exe[j] = 0; }
-    {   u32 k = 0; cmd[k++] = '"'; for (u32 i = 0; exe[i]; i++) cmd[k++] = exe[i]; cmd[k++] = '"';
-        const char *a = " -port "; while (*a) cmd[k++] = *a++;
-        char t[12]; int i = 11; t[i] = 0; u32 v = (u32)g_net_port; do { t[--i] = (char)('0' + v % 10); v /= 10; } while (v); while (t[i]) cmd[k++] = t[i++];
-        a = " -parent "; while (*a) cmd[k++] = *a++;
-        i = 11; v = GetCurrentProcessId(); do { t[--i] = (char)('0' + v % 10); v /= 10; } while (v); while (t[i]) cmd[k++] = t[i++];
-        cmd[k] = 0; }
-    u32 si[17], pi[4];
-    for (int k = 0; k < 17; k++) si[k] = 0;
-    for (int k = 0; k < 4; k++) pi[k] = 0;
-    si[0] = 68;
-    if (!CreateProcessA(exe, cmd, 0, 0, 0, 0x08000000u /* CREATE_NO_WINDOW */, 0, dir, si, pi)) {
-        put("net: coop-server.exe could not start (error "); putn(GetLastError()); put("): "); put(exe); put("\r\n"); return 0;
-    }
-    CloseHandle((HANDLE)pi[0]); CloseHandle((HANDLE)pi[1]);
-    u32 nb = 1; ioctlsocket(g_sock, (long)0x8004667Eu, &nb);
-    g_srv.family = 2; g_srv.port = hton16((unsigned short)g_net_port); g_srv.addr = 0x0100007Fu;
-    for (int k = 0; k < 8; k++) g_srv.zero[k] = 0;
-    u32 t0 = GetTickCount(), ls = 0;
-    g_srv_ack = 0;
-    while (GetTickCount() - t0 < 3000) {
-        if (g_srv_ack) { g_srv_on = 1; put("net: coop-server.exe answers on port "); putn(g_net_port); put(" after "); putn(GetTickCount() - t0); put(" ms (read by the lobby thread)\r\n"); return 1; }
-        if (GetTickCount() - ls >= 100) { ls = GetTickCount(); pkt_srv h; h.magic = SRV_MAGIC; h.kind = 0; h.port = (u32)g_net_port; h.ver = 594; sendto(g_sock, &h, sizeof(h), 0, &g_srv, sizeof(g_srv)); }
-        for (int q = 0; q < 8; q++) {
-            pkt_srv a; sockaddr_in from; int fl = sizeof(from);
-            int r = recvfrom(g_sock, &a, sizeof(a), 0, &from, &fl);
-            if (r < 0) break;
-            if (r == (int)sizeof(a) && a.magic == SRV_MAGIC && a.kind == 1 && from.addr == g_srv.addr && from.port == g_srv.port) {
-                g_srv_on = 1;
-                put("net: coop-server.exe answers on port "); putn(g_net_port); put(" after "); putn(GetTickCount() - t0); put(" ms (log: scripts\\coop-server.log)\r\n");
-                return 1;
-            }
-        }
-        Sleep(10);
-    }
-    return 0;
-}
 static void net_init(void) {
     u8 wsa[512];
     if (WSAStartup(0x0202, wsa) != 0) { put("net: WSAStartup FAILED\r\n"); return; }
@@ -1858,23 +1807,13 @@ static void net_init(void) {
     if (g_lobby_on) {   /* 0.161: menu lobby: the host listens on its port on every interface, the client on any free port */
         me.addr = 0; me.port = g_role == 0 ? hton16((unsigned short)g_net_port) : 0;
     }
-    g_srv_on = 0;
-    if (g_lobby_on && g_role == 0 && cfg("server", 1)) {   /* 0.594 */
-        me.port = 0;
-        if (bind(g_sock, &me, sizeof(me)) == 0 && srv_start()) goto bound;
-        closesocket(g_sock); g_sock = socket(2, 2, 17);
-        if (g_sock == 0xFFFFFFFFu) { put("net: socket FAILED\r\n"); return; }
-        me.port = hton16((unsigned short)g_net_port);
-        put("net: coop-server.exe did not answer: the host takes port "); putn(g_net_port); put(" itself (as before 0.594)\r\n");
-    }
     if (bind(g_sock, &me, sizeof(me)) != 0) { put("net: bind FAILED\r\n"); g_sock = 0xFFFFFFFFu; return; }
-bound:
     u32 nb = 1; ioctlsocket(g_sock, (long)0x8004667Eu /* FIONBIO */, &nb);
     { int sz = 1 << 20; setsockopt(g_sock, 0xFFFF /* SOL_SOCKET */, 0x1002 /* SO_RCVBUF */, &sz, sizeof(sz));
       setsockopt(g_sock, 0xFFFF, 0x1001 /* SO_SNDBUF */, &sz, sizeof(sz)); }
     g_peer.family = 2; g_peer.port = hton16((unsigned short)(base + (1 - g_role))); g_peer.addr = 0x0100007Fu;
     if (g_lobby_on) {
-        if (g_role == 0) { g_peer.port = 0; g_peer.addr = 0; put("net: host on udp port "); putn(g_net_port); put(g_srv_on ? " through coop-server.exe" : ""); put(", the client's address comes with its first packet\r\n"); }
+        if (g_role == 0) { g_peer.port = 0; g_peer.addr = 0; put("net: host on udp port "); putn(g_net_port); put(", the client's address comes with its first packet\r\n"); }
         else { g_peer.port = hton16((unsigned short)g_net_port); g_peer.addr = g_net_ip;
                put("net: client -> "); putn(g_net_ip & 255); put("."); putn((g_net_ip >> 8) & 255); put("."); putn((g_net_ip >> 16) & 255); put("."); putn(g_net_ip >> 24); put(":"); putn(g_net_port); put("\r\n"); }
         return;
@@ -1914,7 +1853,6 @@ static void net_rx(u32 now) {
         if (g_link_dead) continue;   /* 0.592 */
         u32 magic = *(u32 *)rbuf;
         if (magic == PNG_MAGIC) { png_recv(rbuf, n); continue; }
-        if (magic == SRV_MAGIC) { if (n == (int)sizeof(pkt_srv) && ((pkt_srv *)rbuf)->kind == 1) g_srv_ack = 1; continue; }   /* 0.594: the server's answers */
         /* 0.179: world packets (NPC actors, peds, conversations, damage, deaths, police) from the other side's previous
            world: not while I am dark / restarting, and not in the first seconds of my new scene (client 8 s, host 12 s:
            the client restarts a few s after the host). 0.178: idle "clones" at the game-over spots after each Retry. */
@@ -6660,8 +6598,38 @@ static void pcar_recv(void *buf, int len) {
    places (frame + simulation, as the peer's driven car). */
 #define RCMN 16
 typedef struct { u32 hash; float p[3], q[4]; } rcm_ent;
-typedef struct { u32 magic, epoch, n; rcm_ent e[RCMN]; } pkt_rcm;
-static struct { u32 hash, car, ta, tb; float a[7], b[7]; } g_rcm[RCMN];
+typedef struct { u32 magic, epoch, n, t; rcm_ent e[RCMN]; } pkt_rcm;   /* 0.596: + t (the host's high-resolution clock) */
+/* 0.596 (user: the race cars stuttered on the client): as the traffic (0.553 / 0.587): each race car from a small buffer
+   on the host's clock with the adaptive delay, not between the last two packets from their arrival; placed every frame
+   (was at most every 15 ms). */
+typedef struct { u32 hash, car, ta, tb; float a[7], b[7]; tsb_snap sb[TSB_N]; u32 sn, sh; sdl_t sd; } rcm_rc;
+static rcm_rc g_rcm[RCMN];
+static int g_rcm_off, g_rcm_off_ok; static u32 g_rcm_off_t, g_rcm_extra, g_rcm_hold;
+static void rsb_clear(int i) { g_rcm[i].sn = 0; g_rcm[i].sh = 0; g_rcm[i].sd.last_t = 0; }
+static void rsb_push(int i, u32 t, const float *v) {
+    rcm_rc *r = &g_rcm[i];
+    if (r->sn) { tsb_snap *l = &r->sb[(r->sh + TSB_N - 1) % TSB_N]; if ((int)(t - l->t) <= 0) return; }
+    tsb_snap *d = &r->sb[r->sh]; d->t = t; for (int k = 0; k < 7; k++) d->v[k] = v[k];
+    r->sh = (r->sh + 1) % TSB_N; if (r->sn < TSB_N) r->sn++;
+}
+static int rsb_sample(int i, float *out) {   /* as tsb_sample */
+    rcm_rc *r = &g_rcm[i]; u32 n = r->sn; if (!n || !g_rcm_off_ok) return 0;
+    u32 hn = hrms(); float fr = g_hrf;
+    int under = (int)(hn - (u32)g_rcm_off - (u32)r->sd.d - r->sb[(r->sh + TSB_N - 1) % TSB_N].t) > 0;
+    u32 rt = hn - (u32)g_rcm_off - sdl_delay(&r->sd, hn, under);
+    tsb_snap *o = &r->sb[(r->sh + TSB_N - n) % TSB_N];
+    if (n == 1 || (int)(rt - o->t) <= 0) { for (int k = 0; k < 7; k++) out[k] = o->v[k]; return 1; }
+    for (u32 j = 0; j + 1 < n; j++) {
+        tsb_snap *a = &r->sb[(r->sh + TSB_N - n + j) % TSB_N], *b = &r->sb[(r->sh + TSB_N - n + j + 1) % TSB_N];
+        if ((int)(rt - b->t) <= 0) { float t = ((float)(int)(rt - a->t) + fr) / (float)(int)(b->t - a->t); if (t > 1.0f) t = 1.0f; lerp7(a->v, b->v, t, out); return 1; }
+    }
+    tsb_snap *a = &r->sb[(r->sh + TSB_N - 2) % TSB_N], *b = &r->sb[(r->sh + TSB_N - 1) % TSB_N];
+    int ahead = (int)(rt - b->t), span = (int)(b->t - a->t);
+    if (ahead > 200) { ahead = 200; g_rcm_hold++; } else g_rcm_extra++;
+    for (int k = 0; k < 7; k++) out[k] = b->v[k];
+    if (span > 0 && span < 500) { float f = ((float)ahead + fr) / (float)span; for (int k = 0; k < 3; k++) out[k] = b->v[k] + (b->v[k] - a->v[k]) * f; }
+    return 1;
+}
 static volatile u32 g_rcm_rx_t;   /* 0.319: the client's last race-car packet (the race runs on the host) */
 static void car_model_name(u32 car, char *out);
 static int name_racecar(const char *n) { return n && n[0] == 'r' && n[1] == 'a' && n[2] == 'c' && n[3] == 'i' && n[4] == 'n' && n[5] == 'g' && n[6] == '_' && n[7] == 'c' && n[8] == 'a' && n[9] == 'r'; }
@@ -6681,7 +6649,7 @@ static void rcm_send(u32 now) {
     static u32 acts[64]; u32 na = 0, rc = rdf(0x00646DBCu), cnt = rc ? rdf(rc + 0x29C) : 0;
     if (cnt > 32) cnt = 32;
     for (u32 i = 0; i < cnt; i++) { u32 en = rdf(rc + 0x238 + i * 4), car = en ? rdf(en + 0x28) : 0; if (car) acts[na++] = car; }
-    pkt_rcm pk; pk.magic = RCM_MAGIC; pk.epoch = g_epoch; pk.n = 0;
+    pkt_rcm pk; pk.magic = RCM_MAGIC; pk.epoch = g_epoch; pk.n = 0; pk.t = hrms();   /* 0.596 */
     static u32 nlog;
     for (u32 i = 0; i < na && pk.n < RCMN; i++) {
         u32 a = acts[i]; if (!okp(a, 0x2300) || rdf(a) != 0x00623618u || a == g_send_car) continue;
@@ -6692,23 +6660,30 @@ static void rcm_send(u32 now) {
         for (int q = 0; q < 3; q++) e->p[q] = ((float *)(f + 0x40))[q];
         for (int q = 0; q < 4; q++) e->q[q] = ((float *)(f + 0x9C))[q];
     }
-    if (pk.n) sendto(g_sock, (const char *)&pk, (int)(12 + pk.n * sizeof(rcm_ent)), 0, &g_peer, sizeof(g_peer));
+    if (pk.n) sendto(g_sock, (const char *)&pk, (int)(16 + pk.n * sizeof(rcm_ent)), 0, &g_peer, sizeof(g_peer));
     static u32 nl; if (nl++ == 0) { put("RCM host: "); putn(pk.n); put(" race cars streamed\r\n"); }
 }
 static void rcm_recv(void *buf, int len) {
     pkt_rcm *pk = (pkt_rcm *)buf;
     { static u32 nl; if (nl++ == 0) { put("RCM: first race-car packet, len "); putn((u32)len); put(" n "); putn(pk->n); put("\r\n"); } }
-    if (g_role != 1 || len < 12 || pk->n > RCMN || len != (int)(12 + pk->n * sizeof(rcm_ent))) return;
+    if (g_role != 1 || len < 16 || pk->n > RCMN || len != (int)(16 + pk->n * sizeof(rcm_ent))) return;
     if (g_reload_t || g_restart_pending || pk->epoch != g_host_epoch) return;   /* 0.317: not from before a Retry */
     g_rcm_rx_t = GetTickCount() | 1;
-    {   static u32 ep; if (ep != pk->epoch) { ep = pk->epoch; for (int i = 0; i < RCMN; i++) { g_rcm[i].hash = 0; g_rcm[i].car = 0; g_rcm[i].tb = 0; } put("RCM: new epoch, race cars forgotten\r\n"); } }
+    {   static u32 ep; if (ep != pk->epoch) { ep = pk->epoch; for (int i = 0; i < RCMN; i++) { g_rcm[i].hash = 0; g_rcm[i].car = 0; g_rcm[i].tb = 0; rsb_clear(i); } put("RCM: new epoch, race cars forgotten\r\n"); } }
     u32 now = GetTickCount();
+    u32 thn = hrms(); int tro = (int)(thn - pk->t);   /* 0.596: the host's clock, as the traffic */
+    if (!g_rcm_off_ok || tro < g_rcm_off || tro - g_rcm_off > 3000) { g_rcm_off = tro; g_rcm_off_ok = 1; g_rcm_off_t = thn; }
+    else if (thn - g_rcm_off_t >= 200) { g_rcm_off += (int)((thn - g_rcm_off_t) / 200); g_rcm_off_t = thn; if (g_rcm_off > tro) g_rcm_off = tro; }
     for (u32 k = 0; k < pk->n; k++) {
         rcm_ent *e = &pk->e[k];
         int s2 = -1; for (int i = 0; i < RCMN; i++) if (g_rcm[i].hash == e->hash) { s2 = i; break; }
-        if (s2 < 0) for (int i = 0; i < RCMN; i++) if (!g_rcm[i].hash || now - g_rcm[i].tb > 10000) { s2 = i; g_rcm[i].hash = e->hash; g_rcm[i].car = 0; g_rcm[i].tb = 0; break; }
+        if (s2 < 0) for (int i = 0; i < RCMN; i++) if (!g_rcm[i].hash || now - g_rcm[i].tb > 10000) { s2 = i; g_rcm[i].hash = e->hash; g_rcm[i].car = 0; g_rcm[i].tb = 0; rsb_clear(i); break; }
         if (s2 < 0) continue;
         float v[7] = { e->p[0], e->p[1], e->p[2], e->q[0], e->q[1], e->q[2], e->q[3] };
+        {   rcm_rc *r = &g_rcm[s2];   /* 0.596: the buffer (a jump of > 50 m or 2 s of nothing: start again) */
+            if (r->sn) { tsb_snap *l = &r->sb[(r->sh + TSB_N - 1) % TSB_N]; float jx = v[0] - l->v[0], jz = v[2] - l->v[2];
+                if (jx * jx + jz * jz > 2500.0f || (int)(pk->t - l->t) > 2000) rsb_clear(s2); }
+            rsb_push(s2, pk->t, v); sdl_push(&r->sd, pk->t, tro, g_rcm_off); }
         if (!g_rcm[s2].tb || now - g_rcm[s2].tb > 500) { for (int q = 0; q < 7; q++) g_rcm[s2].a[q] = v[q]; g_rcm[s2].ta = now - 40; }
         else { for (int q = 0; q < 7; q++) g_rcm[s2].a[q] = g_rcm[s2].b[q]; g_rcm[s2].ta = g_rcm[s2].tb; }
         for (int q = 0; q < 7; q++) g_rcm[s2].b[q] = v[q];
@@ -6716,11 +6691,9 @@ static void rcm_recv(void *buf, int len) {
     }
 }
 static void rcm_apply(u32 now) {
-    static u32 last, scan_t;
-    if (now - last < 15) return;
-    last = now;
+    static u32 scan_t;   /* 0.596: every frame (was at most every 15 ms) */
     if (g_reload_t || g_restart_pending || g_dark) {   /* 0.317: the world is being rebuilt: old car pointers die (after F3 the cars went mad) */
-        for (int i = 0; i < RCMN; i++) { g_rcm[i].car = 0; g_rcm[i].tb = 0; }
+        for (int i = 0; i < RCMN; i++) { g_rcm[i].car = 0; g_rcm[i].tb = 0; rsb_clear(i); }
         scan_t = 0; return;
     }
     int any = 0; for (int i = 0; i < RCMN; i++) if (g_rcm[i].hash && g_rcm[i].tb && now - g_rcm[i].tb < 1000) any = 1;
@@ -6750,9 +6723,9 @@ static void rcm_apply(u32 now) {
         for (int r = 0; r < 4; r++) if (g_rc[r].actor == car && g_rc[r].last_rx && now - g_rc[r].last_rx < 600) car = 0;   /* the peer drives it */
         if (!car) continue;
         u32 f = rdf(car + 0x68); if (!okp(f, 0x130)) continue;
-        u32 span = g_rcm[i].tb - g_rcm[i].ta; if (!span) span = 40;
-        float t = (float)(now - g_rcm[i].tb) / (float)span; if (t > 1.5f) t = 1.5f;
-        float o[7]; lerp7(g_rcm[i].a, g_rcm[i].b, 1.0f + t > 2.0f ? 1.0f : (t < 0 ? 0.0f : (t > 1.0f ? 1.0f : t)), o);
+        float o[7];
+        if (!rsb_sample(i, o)) continue;   /* 0.596: the buffer on the host's clock */
+        {   static u32 ll; if (g_diag && now - ll > 10000) { ll = now; put("RCM: buffer: delay "); putn((u32)g_rcm[i].sd.d); put(" ms, past the newest "); putn(g_rcm_extra); put(", held "); putn(g_rcm_hold); put("\r\n"); } }
         ((frame_set_rot_t)FN_SET_ROT)(f, o + 3);
         ((frame_set_pos_t)FN_SET_POS)(f, o);
         for (int q = 0; q < 3; q++) ((float *)(car + 0x24))[q] = o[q];
@@ -8345,12 +8318,13 @@ static void cam_diag_race(u32 now) {
         put("CAMDIAG client: FOV "); putf(fov * 57.29578f); put(" host "); if (fresh) putf(g_fov_rx * 57.29578f); else put("-");
         put(" | camera "); putf(d); put(" m from me, in car "); put(rdf(me + 0x98) ? "yes" : "no"); put(" cam+0x10 "); putn(rdf(m + 0x4C + 0x10)); put("\r\n");
     }
-    if (fresh && !cs_playing() && !g_dark && g_fov_rx > 0.2f && g_fov_rx < 3.0f) {
-        float df = fov - g_fov_rx; if (df < 0) df = -df;
-        if (df > 0.0175f) {
-            ((void(THISCALL *)(u32, u32, float))0x00604890u)(0x006BF980u, cam, g_fov_rx);
-            put("CAMDIAG client: my FOV "); putf(fov * 57.29578f); put(" -> the host's "); putf(g_fov_rx * 57.29578f); put("\r\n");
-        }
+    /* 0.600 (user): in the race scene, outside cutscenes, the client's FOV is always 70 degrees (the intro cutscene's 40 stayed
+       after a Retry / F3 when the client sat in a car as it ended; the host's FOV (0.522) did not come during the race). */
+    (void)fresh;
+    if (!cs_playing() && !g_dark && !g_reload_t) {
+        ((void(THISCALL *)(u32, u32, float))0x00604890u)(0x006BF980u, cam, 1.2217305f);
+        float df = fov - 1.2217305f; if (df < 0) df = -df;
+        if (df > 0.0175f) { put("CAMDIAG client: my FOV "); putf(fov * 57.29578f); put(" -> 70\r\n"); }
     }
 }
 static void cam_reset_race(u32 now) {
@@ -12265,7 +12239,7 @@ static void apd_recv(void *buf, int len) {
    enemies read (sitting ones leave their idle on it). The client's shots only did that in the client's game. Client:
    the loaded ammo of the gun in hand (+0x4A0 id, +0x4A4) went down -> "SHT1" with my position. Host: the same noise
    with the client's proxy as the shooter. Not in mise11-vila ("det trezor"). */
-typedef struct { u32 magic, epoch; float p[3]; u32 wid; } pkt_sht;
+typedef struct { u32 magic, epoch; float p[3]; u32 wid, t; } pkt_sht;   /* 0.599: + t (the sender's high-resolution clock) */
 static int vila_on(void) {
     static u32 lm, lchk; static int on;
     u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0;
@@ -12313,27 +12287,62 @@ static int pristav18_on(void) {
     }
     return on;
 }
+/* 0.598 (user): the other player's gunshots are heard. The game's own shot plays the human's weapon sound (+0x6C0, loaded
+   by 0x57EC20 from predmety.def [weapon id * 0xBC + 0x54]); here the same sound id is played once where the shooter is,
+   the way the game plays a sound at a place (0x594300's pick-up sound): driver [0x647ED8] vt 0x50(4) = a 3D sound,
+   place at +0x80 (flag +0xAC), sounds.dat entry by 0x55F820 (ecx 0x646F50: the range / volume of the entry), vt 0x58(3),
+   vt 0x24(1) plays, 0x5ACCB0 (ecx mission) frees it when done. Both sides now send their shots ("SHT1"). */
+static void shot_sound(u32 wid, const float *p) {
+    u32 drv = rdf(0x00647ED8u), tab = rdf(0x006D4C14u), cnt = rdf(0x006D4C18u);
+    u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0;
+    if (!drv || !tab || !m || !wid || wid >= cnt || cnt > 512 || !okp(tab + wid * 0xBC, 0xBC)) return;
+    u32 id = rdf(tab + wid * 0xBC + 0x54);
+    if (!id) return;
+    u32 snd = ((u32(WINAPI *)(u32, u32))vfn(drv, 0x50))(drv, 4);
+    if (!snd || !okp(snd, 0xB0)) return;
+    if ((signed char)*(u8 *)(snd + 0xAC) >= 0) {
+        float *q = (float *)(snd + 0x80); q[0] = p[0]; q[1] = p[1]; q[2] = p[2];
+        *(u32 *)(snd + 0xAC) = (*(u32 *)(snd + 0xAC) & 0xFFFFFEDFu) | 0x40000000u;
+    }
+    ((u8(THISCALL *)(u32, u32, u32))0x0055F820u)(0x00646F50u, snd, id);
+    ((void(WINAPI *)(u32, u32))vfn(snd, 0x58))(snd, 3);
+    ((void(WINAPI *)(u32, u32))vfn(snd, 0x24))(snd, 1);
+    ((void(THISCALL *)(u32, u32))0x005ACCB0u)(m, snd);
+    static u32 nl; if (nl++ < 10) { put("SHOT: the other player's shot heard (weapon "); putn(wid); put(", sound "); putn(id); put(") at "); putf(p[0]); put(" "); putf(p[2]); put("\r\n"); }
+}
 static void sht_tick(u32 now) {
-    static u32 lid, lammo, lme, lsent;
-    if (g_role != 1 || g_sock == 0xFFFFFFFFu) return;
+    static u32 lid, lammo, lme;
+    if (g_role < 0 || g_sock == 0xFFFFFFFFu || !g_peer.port) return;   /* 0.598: both sides (was the client only) */
     u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0, me = m ? rdf(m + 0xE4) : 0;
     if (!me || g_dark || g_reload_t) { lme = 0; return; }
     u32 id = *(u16 *)(me + 0x4A0), ammo = rdf(me + 0x4A4);
     int shot = me == lme && id && id == lid && ammo < lammo && lammo - ammo < 20;
     lme = me; lid = id; lammo = ammo;
-    if (!shot || now - lsent < 100) return;
-    lsent = now;
+    if (!shot) return;   /* 0.598: every shot (was at most one per 100 ms: the Thompson's shots were lost) */
+    (void)now;
     u32 f = rdf(me + 0x68); if (!okp(f, 0x50)) return;
-    pkt_sht pk; pk.magic = SHT_MAGIC; pk.epoch = g_host_epoch; pk.wid = id;
+    pkt_sht pk; pk.magic = SHT_MAGIC; pk.epoch = g_role == 0 ? g_epoch : g_host_epoch; pk.wid = id; pk.t = hrms();
     for (int k = 0; k < 3; k++) pk.p[k] = ((float *)(f + 0x40))[k];
     pk.p[1] += 1.5f;
     sendto(g_sock, (const char *)&pk, sizeof(pk), 0, &g_peer, sizeof(g_peer));
-    static u32 nl; if (nl++ < 10) { put("SHOT: I fired (weapon "); putn(id); put("): told the host\r\n"); }
+    static u32 nl; if (nl++ < 10) { put("SHOT: I fired (weapon "); putn(id); put("): told the other player\r\n"); }
 }
 static void sht_recv(void *buf, int len) {
     pkt_sht *pk = (pkt_sht *)buf;
-    if (g_role != 0 || len != (int)sizeof(pkt_sht) || pk->epoch != g_epoch || g_dark || g_reload_t || !g_scene_t) return;
+    if (g_role < 0 || len != (int)sizeof(pkt_sht) || g_dark || g_reload_t || !g_scene_t) return;
+    if (pk->epoch != (g_role == 0 ? g_epoch : g_host_epoch)) return;
     u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m || !rdf(m + 0xE4)) return;
+    {   /* 0.599 (user): a shot that comes > 300 ms late (the line stalled, the packets came at once) is not played. Age =
+           (arrival - the sender's clock) - the smallest such offset seen (as the traffic's clock, creeping 5 ms a second). */
+        static int off, ok; static u32 off_t, lskip;
+        u32 hn = hrms(); int o = (int)(hn - pk->t);
+        if (!ok || o < off || o - off > 30000) { off = o; ok = 1; off_t = hn; }
+        else if (hn - off_t >= 200) { off += (int)((hn - off_t) / 200); off_t = hn; if (off > o) off = o; }
+        int age = o - off;
+        if (age > 300) { static u32 nl; if (nl++ < 10 || hn - lskip > 10000) { lskip = hn; put("SHOT: a shot "); putn((u32)age); put(" ms late: not played\r\n"); } }
+        else if (!cs_playing()) shot_sound(pk->wid, pk->p);   /* 0.598 */
+    }
+    if (g_role != 0) return;   /* the enemies' noise: the host's world only */
     if (!g_proxy || !okp(g_proxy, 0x700) || rdf(g_proxy + 0x68) == 0) return;
     if (vila_on()) { static u32 nl; if (nl++ < 3) put("SHOT: the client fired, mise11-vila: no noise\r\n"); return; }
     float pos[3] = { pk->p[0], pk->p[1], pk->p[2] };
@@ -12353,7 +12362,7 @@ static void sht_recv(void *buf, int len) {
    morale). Once per actor per scene (new ones every second); logged ("AITUNE"). Shooting / the rest unchanged. */
 static void aitune_tick(u32 now) {
     static u32 last, lsc, done[512], nd, nlog, lchk; static int kost;
-    static u32 ew[64], nw; static float el[64]; static int uli;
+    static u32 ew[64], nw; static float el[64]; static int uli, sara;
     if (g_role != 0 || !g_scene_t || g_dark || g_reload_t) return;
     u32 g = rdf(0x0063788Cu), m = g ? rdf(g + 0x24) : 0; if (!m || !rdf(m + 0xE4)) return;
     if (kost && now - last < 1000) {   /* 0.468 (user, test): mise08-kostel energy watch, every tick: each change logged */
@@ -12368,9 +12377,11 @@ static void aitune_tick(u32 now) {
     static u32 acts[2048]; u32 n = npc_list_game(0, acts, 2048);
     if (lsc != g_scene_t || now - lchk > 10000) {
         if (lsc != g_scene_t) { nd = 0; nw = 0; }
-        lsc = g_scene_t; lchk = now; int was = kost; kost = 0;
+        lsc = g_scene_t; lchk = now; int was = kost; kost = 0; sara = 0;
         uli = okp(find_frame_named("ulice1_end"), 0x50);   /* 0.579: mise02-ulicka */
-        for (u32 i = 0; i < n && !kost; i++) { u32 fr = rdf(acts[i] + 0x68); if (rdf(acts[i] + 0x10) == 5 && okp(fr, 0x104)) { const char *nm = frame_name(fr); if (nm && !IsBadReadPtr(nm, 16) && lstrcmpiA(nm, "detector_vez01") == 0) kost = 1; } }
+        for (u32 i = 0; i < n && !(kost && sara); i++) { u32 fr = rdf(acts[i] + 0x68); if (rdf(acts[i] + 0x10) == 5 && okp(fr, 0x104)) { const char *nm = frame_name(fr); if (nm && !IsBadReadPtr(nm, 16)) {
+            if (lstrcmpiA(nm, "detector_vez01") == 0) kost = 1;
+            if (lstrcmpiA(nm, "detector_prepadeni") == 0) sara = 1; } } }   /* 0.596: mise07-sara's alley */
         (void)was;
     }
 
@@ -12415,6 +12426,7 @@ static void aitune_tick(u32 now) {
                load (SalMan02K 122 -> 160 -> 262). Now each actor's first max seen in this mission (by name) is its own
                value; the target is that x mul, and an actor already at it is left alone (the same on every load). */
             float mul = mise20_on() ? 1.4f : 2.0f;   /* 0.496 (user): the last mission x1.4, else x2 (0.475) */
+            if (sara) { mul = 1.6f; static u32 nl7; if (nl7++ < 8) { put("AITUNE: mise07-sara's alley: ""); putsafe(frame_name(rdf(a + 0x68)), 16); put("" energy x1.6 (20 % less than x2, user)\r\n"); } }   /* 0.596 (user): the three men after the cutscene */
             static u32 th[512], tn, tcarry, tm; static float to[512];
             { u32 gq = rdf(0x0063788Cu), mq = gq ? rdf(gq + 0x24) : 0; if (mq != tm || g_carry_t != tcarry) { tm = mq; tcarry = g_carry_t; tn = 0; } }
             u32 hh = str_hash(frame_name(rdf(a + 0x68)));
@@ -14608,7 +14620,7 @@ static int g_role_fixed = -1;   /* 0.167: the role's game hooks stay once instal
 static int role_commit(int role, const char *why) {
     if (g_role >= 0 || role < 0 || role > 1) return g_role == role;
     if (g_role_fixed >= 0 && g_role_fixed != role) { put("LOBBY: the other role needs a game restart\r\n"); return 0; }
-    g_net_started = 1;   /* 0.595: before g_role: the lobby thread ran net_init a second time while this one waited for the server */
+    g_net_started = 1;   /* 0.596: before g_role: the lobby thread could run net_init a second time (two sockets) */
     g_role = role;
     net_init();
     if (g_sock == 0xFFFFFFFFu) { put("LOBBY: port taken, "); put(role == 0 ? "there is a host here already" : "there is a client here already"); put("\r\n"); g_role = -1; g_net_started = 0; g_lb_bindfail = 1; return 0; }
@@ -14635,8 +14647,7 @@ static void lb_recv(void *buf, int len, void *fromp) {
     sockaddr_in *from = (sockaddr_in *)fromp;
     if (g_role == 0 && g_lobby_on && from && pk->role == 1 && (g_peer.addr != from->addr || g_peer.port != from->port)) {
         g_peer = *from;
-        if (g_srv_on) put("LOBBY: a client joined through coop-server.exe, its address in coop-server.log; server ");
-        else put("LOBBY: a client joined from "); putn(from->addr & 255); put("."); putn((from->addr >> 8) & 255); put("."); putn((from->addr >> 16) & 255); put("."); putn(from->addr >> 24);
+        put("LOBBY: a client joined from "); putn(from->addr & 255); put("."); putn((from->addr >> 8) & 255); put("."); putn((from->addr >> 16) & 255); put("."); putn(from->addr >> 24);
         put(":"); putn(((from->port & 255) << 8) | (from->port >> 8)); put("\r\n");
     }
     { int k = 0; for (; k < 23 && pk->name[k]; k++) g_peer_name[k] = pk->name[k]; g_peer_name[k] = 0; }
@@ -15443,7 +15454,6 @@ static void mm_leave(int pg) {
     g_role = -1; g_net_started = 0; g_lb_peer_t = 0; g_lb_peer_role = 9; g_peer_name[0] = 0; g_lb_host_loaded = 0;
     g_peer.port = 0; g_peer.addr = 0;
     g_link_dead = 0; g_link_dead_t = 0; g_png_rx_max = 0; g_png_rtt = 0; g_png_loss = -1.0f;   /* 0.592 */
-    g_srv_on = 0;   /* 0.594: the server stays until the game closes; the next lobby on this port uses it again */
     put("LOBBY: left the lobby\r\n");
     save_dir(0);   /* 0.217 */
     mm_page(pg, 1);
@@ -15631,7 +15641,6 @@ static u32 WINAPI lobby_thread(void *arg) {
                     if (n <= 0) break;
                     if (g_link_dead) continue;   /* 0.592 */
                     if (n == (int)sizeof(pkt_png) && *(u32 *)buf == PNG_MAGIC) png_recv(buf, n);
-                    else if (n == (int)sizeof(pkt_srv) && *(u32 *)buf == SRV_MAGIC) { if (((pkt_srv *)buf)->kind == 1) g_srv_ack = 1; }   /* 0.595 */
                     else if (n == (int)sizeof(pkt_lb) && *(u32 *)buf == LB_MAGIC) lb_recv(buf, n, &from);
                     else if (n == (int)sizeof(pkt_cs) && *(u32 *)buf == CS_MAGIC) cs_recv(buf, n);
                     else if (n == (int)sizeof(pkt_dead) && *(u32 *)buf == DEAD_MAGIC && g_in_race && g_role == 0) { if (!g_race_client_dead) { g_race_client_dead = 1; put("RACE: the client's Tommy died (during the race)\r\n"); } }   /* 0.297 */
@@ -15655,9 +15664,7 @@ static u32 WINAPI lobby_thread(void *arg) {
                         put(" dark="); putn((u32)g_dark); put(" leaving="); putn(g_leaving_t ? 1 : 0); put(" reload="); putn(g_reload_t ? 1 : 0); put(" cs_wait="); putn(g_cs_wait_t ? 1 : 0); put(")\r\n"); flush(); }
                 } else stall_logged = 0;
             }
-            if (g_role >= 0 && now - lastsend > 500) { lastsend = now; lb_send(1);
-                if (g_srv_on && g_role == 0 && g_sock != 0xFFFFFFFFu) {   /* 0.594: the host's hello keeps its place on the server */
-                    pkt_srv h; h.magic = SRV_MAGIC; h.kind = 0; h.port = (u32)g_net_port; h.ver = 594; sendto(g_sock, &h, sizeof(h), 0, &g_srv, sizeof(g_srv)); } }
+            if (g_role >= 0 && now - lastsend > 500) { lastsend = now; lb_send(1); }
             png_tick(now);   /* 0.592 */
             {   /* 0.592: the other player gone for 10 s in a game: dead link (no reconnect until the main menu) */
                 u32 pt = g_lb_peer_t, nw = GetTickCount();
@@ -15858,7 +15865,7 @@ static long WINAPI crash_veh(void *ep) {
         u32 v = *(u32 *)a;
         if ((v >= 0x00401000u && v < 0x00620000u) || (v >= g_mod_lo && v < g_mod_hi)) { put(" "); putx(v); if (v >= g_mod_lo && v < g_mod_hi) { put("(+"); putx(v - g_mod_lo); put(")"); } shown++; }
     }
-    put("\r\n  last: version 0.595, role "); putn((u32)g_role); put(", t="); putn(GetTickCount() - g_t0); put("\r\n");
+    put("\r\n  last: version 0.601, role "); putn((u32)g_role); put(", t="); putn(GetTickCount() - g_t0); put("\r\n");
     if (!g_diag && n == 1) {   /* 0.592: the lines just before the crash (dropped from the release log), once */
         put("  before the crash:\r\n");
         for (u32 j = 0; j < RING_N; j++) { u32 k = (g_ringi + j) % RING_N; if (!g_ringl[k]) continue;
@@ -15889,7 +15896,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    hrms(); put("coop_probe 0.595 pid="); putn(GetCurrentProcessId());
+    hrms(); put("coop_probe 0.601 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);

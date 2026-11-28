@@ -1,0 +1,79 @@
+MAFIA CO-OP MOD - INSTALLATION
+==============================
+
+Mod version: coop_probe 0.601
+
+REQUIREMENTS
+- Mafia: The City of Lost Heaven, version 1.2 (Steam version or any 1.2 version)
+- Both players must use the same mod version.
+
+INSTALLATION
+1. Copy everything in this folder into the game folder (the folder that
+   contains Game.exe). The result must look like this:
+     Mafia\dinput8.dll
+     Mafia\scripts\coop_probe.asi
+     Mafia\scripts\coop.ini
+     Mafia\scripts\Mafia.WidescreenFix.asi   (recommended, see below)
+     Mafia\scripts\Mafia.WidescreenFix.ini   (recommended, see below)
+2. If the game folder already has a dinput8.dll (from another mod), you
+   do not need to replace it: if it is an ASI loader too, coop_probe.asi
+   is loaded anyway.
+
+RECOMMENDED: MAFIA WIDESCREEN FIX (INCLUDED)
+Mafia.WidescreenFix.asi and Mafia.WidescreenFix.ini are not part of the
+co-op mod. They are included for a better game experience; copying them
+is optional, but strongly recommended. The co-op mod was tested with
+them installed.
+
+   Made by behar (part of ThirteenAG's Widescreen Fixes Pack).
+   Download page: https://www.nexusmods.com/mafia/mods/2
+
+   - Fixes the HUD at 1080p and other widescreen resolutions.
+   - Needed to change the draw distance and the FPS limit.
+   - The included Mafia.WidescreenFix.ini is already set:
+       FPS Limit = 110       (do NOT set it higher than 120: above
+                              that, npcs become buggy)
+       New Distance = 1200.0 (draw distance)
+   - All other settings are at their defaults.
+   - If you already have this fix installed, you can keep your own files,
+     but check the three settings above.
+
+IN THE GAME
+- The main menu has "Host Game" / "Join Game" lines.
+- Host: choose "Host Game", then start a new game or load a save.
+- Client: choose "Join Game" and enter the host's IP address.
+- The host's chosen UDP port (default 27801) must be open on the host's
+  side. If Windows Firewall asks, allow it.
+- If you do not know how to open a port: on the Host Game page set
+  "Auto port (UPnP)" to On. The mod asks the router to open the port.
+  If it works, the lobby shows "Opened - IP: x.x.x.x" (the client enters
+  this IP).
+  - "UPnP: no router": turn on UPnP in your router's settings.
+  - "UPnP: no public IP": your connection uses a shared IP (CGNAT);
+    opening a port will not help. Use a virtual network program such as
+    Radmin VPN or ZeroTier instead.
+  - Any other error: open the port by hand in your router.
+
+
+
+- Press "T" to open the chat. Press F6 to see the co-op commands.
+- The bottom right corner shows the connection: ping (ms) and packet
+  loss (%). Green is good, yellow is weak, red is bad.
+- If nothing comes from the other player for 10 seconds, the game shows
+  "Connection lost". You cannot reconnect into the running game: both
+  players go back to the main menu, the host opens the lobby again and
+  the client joins again.
+- Display settings (resolution, fullscreen / window) are the game's own
+  settings; the mod does not change them.
+
+NOTES
+- You do not need to edit coop.ini: the player name, the last IP and the
+  port are saved there when you enter them in the menu.
+- Saves are written to the "savecoop" (host) and "savecocl" (client)
+  folders in the game folder; your normal saves are not touched.
+- On every start a small coop_probe_XXXX.log file is written to the
+  scripts folder. If something goes wrong (or the game crashes), send
+  this file.
+
+dinput8.dll: Ultimate ASI Loader (ThirteenAG, MIT license).
+It is not part of this mod; it is only needed to load the .asi files.

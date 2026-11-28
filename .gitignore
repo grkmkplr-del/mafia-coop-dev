@@ -17,3 +17,9 @@ mod/coop_probe.asi
 
 # Logs
 *.log
+
+# Not in the repo (owner, 2026-11-28)
+games/
+run_two.bat
+mafia-coop.rar
+install.rar

@@ -1,10 +1,18 @@
 # Changelog
 
-Development history of the Mafia (2002) co-op mod, build by build. Each "probe" version below was built, run in two game copies side by side and checked against its logs; the full per-version log (what was tried, what the logs showed, what changed) is in [NOTES.md](games/mafia-the-city-of-lost-heaven/NOTES.md).
+Development history of the Mafia (2002) co-op mod, build by build. Each "probe" version below was built, run in two game copies side by side and checked against its logs.
 
-Dates come from NOTES.md where it gives them, otherwise from the file dates of the known-good backups in `backup/`.
+Dates come from the development log and from the file dates of the backups.
 
 ---
+
+## 0.594 – 0.601: server exe (dropped), race buffer, gunshot sounds (2026-11-28, backups 0.593, 0.595)
+- **0.594 – 0.595** coop-server.exe (own UDP relay, SA:COOP's way, mod/server.c): host runs it hidden, relays host <-> one client; lobby fixes (single net_init, server answer from both threads). **Dropped by the owner** (no exe in the mod: antivirus; 0.593 felt a bit better in a 120 km test, ~30-35 ms, 0 % loss). Kept in mod/backup_0.595.
+- **0.596** (from 0.593) role_commit fix kept; **race cars (RCM1) buffered** on the host clock with the adaptive delay, applied every frame.
+- **0.597** AITUNE: mise07-sara alley enemies x1.6 instead of x2.
+- **0.598 – 0.599** **Gunshots heard on the other side:** SHT1 both ways for every shot, the receiver plays the weapon's 3D sound (predmety.def sound, one-off like the pick-up sound); shots > 300 ms late not played. Host enemy noise for the client's shots unchanged.
+- **0.600** Race scene, client: FOV forced to 70 deg every 2 s outside cutscenes (stayed 40 after a host death / F3).
+- **0.601** F9 (to Salieri's bar) off. Release package renamed install/ -> mafia-coop/, now with the recommended Mafia Widescreen Fix (FPS limit 110, draw distance 1200).
 
 ## 0.587 – 0.593: buffers, redundancy, ping / loss, link loss (2026-11-27, backups 0.586, 0.587, 0.589, 0.591)
 - **0.587** Buffers from 0.586 measured against 0.574 (rider, clumsy lag): move jerk 0.66 -> 0.31 cm, big steps 2.3 -> 1.3 %, jumps at loads 21.6 -> 0.6 cm.

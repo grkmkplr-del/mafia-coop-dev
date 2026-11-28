@@ -4,7 +4,7 @@
 
 A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays the story as Tommy and runs every mission script. The second player joins the same mission and sees the same world, the same NPCs, cars and police, and can fight, drive and ride along.
 
-**Status:** 🚧 Work in progress, current build **probe 0.593**. Full development history in [CHANGELOG.md](CHANGELOG.md), detailed research log in [NOTES.md](games/mafia-the-city-of-lost-heaven/NOTES.md).
+**Status:** 🚧 Work in progress, current build **probe 0.601**. Full development history in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
@@ -29,7 +29,7 @@ A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays th
 - **Story progress.** All missions tested and fixed. Online play over the internet works (small momentary glitches depending on the connection).
 - **Network smoothing.** Traffic, police cars, NPCs and the peer's car are shown from short buffers (100 ms back on the sender clock); cars are driven by speed / yaw correction with the driver's controls instead of being snapped.
 - **Networking.** Host by IP with a port opened by hand, or "Auto port (UPnP)" on the host page (the mod maps the UDP port on the router and shows the external IP).
-- **Release package.** `install/`: Ultimate ASI Loader (dinput8.dll), coop_probe.asi, a minimal coop.ini and DO_NOT_SKIP.txt with the install steps.
+- **Release package.** `mafia-coop/`: Ultimate ASI Loader (dinput8.dll), coop_probe.asi, a minimal coop.ini and DO_NOT_SKIP.txt with the install steps.
 - **Tougher enemies.** AITUNE (host): enemy reactions / sight / hearing / shooting 1.0, energy x2.0 (x1.4 in the last mission; off in mise11-vila and mise18-pristav). Enemies hear the client's shots (SHT1).
 - **Sync status (owner):** pedestrians, enemies, trams fully synced; foot police only partly. Many missions need their own fixes (scene-specific ticks keyed by script names).
 - **Chat and help.** T opens an in-game chat, F6 shows the co-op keys.
@@ -55,7 +55,7 @@ A story co-op mod for *Mafia: The City of Lost Heaven* (2002). The host plays th
 
 1. Use a **separate test copy** of the game, never the Steam install.
 2. Install Ultimate ASI Loader in the test copy and put `coop_probe.asi` and `coop.ini` into `<game>\scripts\`.
-3. Place the test copy at `test-install\Mafia\Mafia` next to `run_two.bat` and run `run_two.bat`: it starts two copies side by side, 5 s apart. The first one is the host.
+3. Start two copies of the test game side by side; the first one hosts from the main menu lobby, the second joins.
 4. Logs: `<game>\scripts\coop_probe.log`.
 
 ### coop.ini
@@ -77,15 +77,14 @@ cd mod
 
 ```
 mod/            source: probe.c (the whole mod), effects.h, .def import lists, build.sh, coop.ini
+mod/backup_0.xxx/  later builds (and source snapshots) kept by version
 backup/         known-good builds (.asi) and source snapshots (.c) of earlier versions
-games/mafia-the-city-of-lost-heaven/
-                NOTES.md (research and test log), PLAN.md, script command census (.tsv, .md)
-run_two.bat     starts two test copies side by side
+mafia-coop/     the release package: ASI loader, coop_probe.asi, coop.ini, recommended Widescreen Fix, DO_NOT_SKIP.txt
 ```
 
 ## Third-party code
 
-None. The mod is written from scratch against the game's own functions, found with Ghidra. Public research notes from coop-anything PR #172 were used as a map; no code was copied.
+The release package includes Ultimate ASI Loader (dinput8.dll) and the optional Mafia Widescreen Fix (behar / ThirteenAG's Widescreen Fixes Pack); they are not part of the mod. The mod itself is written from scratch against the game's own functions, found with Ghidra. Public research notes from coop-anything PR #172 were used as a map; no code was copied.
 
 ## License
 
