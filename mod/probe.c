@@ -136,6 +136,7 @@ IMP int WINAPI recvfrom(u32, void *, int, int, void *, int *);
 IMP int WINAPI ioctlsocket(u32, long, u32 *);
 IMP int WINAPI setsockopt(u32, int, int, const void *, int);
 IMP int WINAPI closesocket(u32);
+IMP BOOL WINAPI CreateProcessA(const char *, char *, void *, void *, BOOL, u32, void *, const char *, void *, void *);   /* 0.594 */
 IMP int WINAPI connect(u32, const void *, int);   /* 0.548: UPnP */
 IMP int WINAPI send(u32, const void *, int, int);
 IMP int WINAPI recv(u32, void *, int, int);
@@ -1766,6 +1767,13 @@ static volatile u32 g_png_rx_max, g_png_rx_n; static volatile float g_png_rtt, g
 /* 0.592 (user): the other player gone (nothing for 10 s, even the lobby thread's packets): a message, no reconnect into
    the running game; everything from the other side is dropped until the main menu, where the lobby is open again. */
 static volatile u32 g_link_dead, g_link_dead_t; static sockaddr_in g_link_peer;
+/* 0.594 (user, SA:COOP's way): the host's game starts coop-server.exe (next to this file, hidden) on the lobby port and
+   talks to it on 127.0.0.1; the server hands every packet on to the other player. The client is unchanged (host IP +
+   port). The host's own socket takes any free port. No answer from the server in 3 s: the host takes the port itself
+   as before. coop.ini server=0 turns the server off. */
+#define SRV_MAGIC 0x31565253u /* "SRV1" */
+typedef struct { u32 magic, kind, port, ver; } pkt_srv;   /* kind 0 the host's hello, 1 the server's answer */
+static volatile u32 g_srv_on, g_srv_ack; static sockaddr_in g_srv;   /* 0.595: g_srv_ack: the answer, also when another thread read it */
 static void png_recv(const void *buf, int n) {
     const pkt_png *pk = (const pkt_png *)buf;
     if (n != (int)sizeof(pkt_png) || g_link_dead) return;
@@ -1797,6 +1805,49 @@ typedef struct { u32 magic, seq, t; float x, y, z; float q[4]; char sector[32]; 
 
 static unsigned short hton16(unsigned short v) { return (unsigned short)((v >> 8) | (v << 8)); }
 
+static int srv_start(void) {   /* 0.594: g_sock bound to a free port; start the server and wait for its answer */
+    char dir[300], exe[330], cmd[420]; u32 n = 0, j = 0;
+    while (g_ini[n] && n < 290) { dir[n] = g_ini[n]; n++; }
+    while (n && dir[n - 1] != '\\' && dir[n - 1] != '/') n--;
+    dir[n] = 0;
+    for (j = 0; j < n; j++) exe[j] = dir[j];
+    { const char *f = "coop-server.exe"; while (*f) exe[j++] = *f++; exe[j] = 0; }
+    {   u32 k = 0; cmd[k++] = '"'; for (u32 i = 0; exe[i]; i++) cmd[k++] = exe[i]; cmd[k++] = '"';
+        const char *a = " -port "; while (*a) cmd[k++] = *a++;
+        char t[12]; int i = 11; t[i] = 0; u32 v = (u32)g_net_port; do { t[--i] = (char)('0' + v % 10); v /= 10; } while (v); while (t[i]) cmd[k++] = t[i++];
+        a = " -parent "; while (*a) cmd[k++] = *a++;
+        i = 11; v = GetCurrentProcessId(); do { t[--i] = (char)('0' + v % 10); v /= 10; } while (v); while (t[i]) cmd[k++] = t[i++];
+        cmd[k] = 0; }
+    u32 si[17], pi[4];
+    for (int k = 0; k < 17; k++) si[k] = 0;
+    for (int k = 0; k < 4; k++) pi[k] = 0;
+    si[0] = 68;
+    if (!CreateProcessA(exe, cmd, 0, 0, 0, 0x08000000u /* CREATE_NO_WINDOW */, 0, dir, si, pi)) {
+        put("net: coop-server.exe could not start (error "); putn(GetLastError()); put("): "); put(exe); put("\r\n"); return 0;
+    }
+    CloseHandle((HANDLE)pi[0]); CloseHandle((HANDLE)pi[1]);
+    u32 nb = 1; ioctlsocket(g_sock, (long)0x8004667Eu, &nb);
+    g_srv.family = 2; g_srv.port = hton16((unsigned short)g_net_port); g_srv.addr = 0x0100007Fu;
+    for (int k = 0; k < 8; k++) g_srv.zero[k] = 0;
+    u32 t0 = GetTickCount(), ls = 0;
+    g_srv_ack = 0;
+    while (GetTickCount() - t0 < 3000) {
+        if (g_srv_ack) { g_srv_on = 1; put("net: coop-server.exe answers on port "); putn(g_net_port); put(" after "); putn(GetTickCount() - t0); put(" ms (read by the lobby thread)\r\n"); return 1; }
+        if (GetTickCount() - ls >= 100) { ls = GetTickCount(); pkt_srv h; h.magic = SRV_MAGIC; h.kind = 0; h.port = (u32)g_net_port; h.ver = 594; sendto(g_sock, &h, sizeof(h), 0, &g_srv, sizeof(g_srv)); }
+        for (int q = 0; q < 8; q++) {
+            pkt_srv a; sockaddr_in from; int fl = sizeof(from);
+            int r = recvfrom(g_sock, &a, sizeof(a), 0, &from, &fl);
+            if (r < 0) break;
+            if (r == (int)sizeof(a) && a.magic == SRV_MAGIC && a.kind == 1 && from.addr == g_srv.addr && from.port == g_srv.port) {
+                g_srv_on = 1;
+                put("net: coop-server.exe answers on port "); putn(g_net_port); put(" after "); putn(GetTickCount() - t0); put(" ms (log: scripts\\coop-server.log)\r\n");
+                return 1;
+            }
+        }
+        Sleep(10);
+    }
+    return 0;
+}
 static void net_init(void) {
     u8 wsa[512];
     if (WSAStartup(0x0202, wsa) != 0) { put("net: WSAStartup FAILED\r\n"); return; }
@@ -1807,13 +1858,23 @@ static void net_init(void) {
     if (g_lobby_on) {   /* 0.161: menu lobby: the host listens on its port on every interface, the client on any free port */
         me.addr = 0; me.port = g_role == 0 ? hton16((unsigned short)g_net_port) : 0;
     }
+    g_srv_on = 0;
+    if (g_lobby_on && g_role == 0 && cfg("server", 1)) {   /* 0.594 */
+        me.port = 0;
+        if (bind(g_sock, &me, sizeof(me)) == 0 && srv_start()) goto bound;
+        closesocket(g_sock); g_sock = socket(2, 2, 17);
+        if (g_sock == 0xFFFFFFFFu) { put("net: socket FAILED\r\n"); return; }
+        me.port = hton16((unsigned short)g_net_port);
+        put("net: coop-server.exe did not answer: the host takes port "); putn(g_net_port); put(" itself (as before 0.594)\r\n");
+    }
     if (bind(g_sock, &me, sizeof(me)) != 0) { put("net: bind FAILED\r\n"); g_sock = 0xFFFFFFFFu; return; }
+bound:
     u32 nb = 1; ioctlsocket(g_sock, (long)0x8004667Eu /* FIONBIO */, &nb);
     { int sz = 1 << 20; setsockopt(g_sock, 0xFFFF /* SOL_SOCKET */, 0x1002 /* SO_RCVBUF */, &sz, sizeof(sz));
       setsockopt(g_sock, 0xFFFF, 0x1001 /* SO_SNDBUF */, &sz, sizeof(sz)); }
     g_peer.family = 2; g_peer.port = hton16((unsigned short)(base + (1 - g_role))); g_peer.addr = 0x0100007Fu;
     if (g_lobby_on) {
-        if (g_role == 0) { g_peer.port = 0; g_peer.addr = 0; put("net: host on udp port "); putn(g_net_port); put(", the client's address comes with its first packet\r\n"); }
+        if (g_role == 0) { g_peer.port = 0; g_peer.addr = 0; put("net: host on udp port "); putn(g_net_port); put(g_srv_on ? " through coop-server.exe" : ""); put(", the client's address comes with its first packet\r\n"); }
         else { g_peer.port = hton16((unsigned short)g_net_port); g_peer.addr = g_net_ip;
                put("net: client -> "); putn(g_net_ip & 255); put("."); putn((g_net_ip >> 8) & 255); put("."); putn((g_net_ip >> 16) & 255); put("."); putn(g_net_ip >> 24); put(":"); putn(g_net_port); put("\r\n"); }
         return;
@@ -1853,6 +1914,7 @@ static void net_rx(u32 now) {
         if (g_link_dead) continue;   /* 0.592 */
         u32 magic = *(u32 *)rbuf;
         if (magic == PNG_MAGIC) { png_recv(rbuf, n); continue; }
+        if (magic == SRV_MAGIC) { if (n == (int)sizeof(pkt_srv) && ((pkt_srv *)rbuf)->kind == 1) g_srv_ack = 1; continue; }   /* 0.594: the server's answers */
         /* 0.179: world packets (NPC actors, peds, conversations, damage, deaths, police) from the other side's previous
            world: not while I am dark / restarting, and not in the first seconds of my new scene (client 8 s, host 12 s:
            the client restarts a few s after the host). 0.178: idle "clones" at the game-over spots after each Retry. */
@@ -14546,10 +14608,10 @@ static int g_role_fixed = -1;   /* 0.167: the role's game hooks stay once instal
 static int role_commit(int role, const char *why) {
     if (g_role >= 0 || role < 0 || role > 1) return g_role == role;
     if (g_role_fixed >= 0 && g_role_fixed != role) { put("LOBBY: the other role needs a game restart\r\n"); return 0; }
+    g_net_started = 1;   /* 0.595: before g_role: the lobby thread ran net_init a second time while this one waited for the server */
     g_role = role;
     net_init();
-    if (g_sock == 0xFFFFFFFFu) { put("LOBBY: port taken, "); put(role == 0 ? "there is a host here already" : "there is a client here already"); put("\r\n"); g_role = -1; g_lb_bindfail = 1; return 0; }
-    g_net_started = 1;
+    if (g_sock == 0xFFFFFFFFu) { put("LOBBY: port taken, "); put(role == 0 ? "there is a host here already" : "there is a client here already"); put("\r\n"); g_role = -1; g_net_started = 0; g_lb_bindfail = 1; return 0; }
     put("LOBBY: I am the "); put(role == 0 ? "host" : "client"); put(" ("); put(why); put(")\r\n");
     save_dir(1);   /* 0.217 */
     if (g_role_fixed < 0) {
@@ -14573,7 +14635,8 @@ static void lb_recv(void *buf, int len, void *fromp) {
     sockaddr_in *from = (sockaddr_in *)fromp;
     if (g_role == 0 && g_lobby_on && from && pk->role == 1 && (g_peer.addr != from->addr || g_peer.port != from->port)) {
         g_peer = *from;
-        put("LOBBY: a client joined from "); putn(from->addr & 255); put("."); putn((from->addr >> 8) & 255); put("."); putn((from->addr >> 16) & 255); put("."); putn(from->addr >> 24);
+        if (g_srv_on) put("LOBBY: a client joined through coop-server.exe, its address in coop-server.log; server ");
+        else put("LOBBY: a client joined from "); putn(from->addr & 255); put("."); putn((from->addr >> 8) & 255); put("."); putn((from->addr >> 16) & 255); put("."); putn(from->addr >> 24);
         put(":"); putn(((from->port & 255) << 8) | (from->port >> 8)); put("\r\n");
     }
     { int k = 0; for (; k < 23 && pk->name[k]; k++) g_peer_name[k] = pk->name[k]; g_peer_name[k] = 0; }
@@ -15380,6 +15443,7 @@ static void mm_leave(int pg) {
     g_role = -1; g_net_started = 0; g_lb_peer_t = 0; g_lb_peer_role = 9; g_peer_name[0] = 0; g_lb_host_loaded = 0;
     g_peer.port = 0; g_peer.addr = 0;
     g_link_dead = 0; g_link_dead_t = 0; g_png_rx_max = 0; g_png_rtt = 0; g_png_loss = -1.0f;   /* 0.592 */
+    g_srv_on = 0;   /* 0.594: the server stays until the game closes; the next lobby on this port uses it again */
     put("LOBBY: left the lobby\r\n");
     save_dir(0);   /* 0.217 */
     mm_page(pg, 1);
@@ -15567,6 +15631,7 @@ static u32 WINAPI lobby_thread(void *arg) {
                     if (n <= 0) break;
                     if (g_link_dead) continue;   /* 0.592 */
                     if (n == (int)sizeof(pkt_png) && *(u32 *)buf == PNG_MAGIC) png_recv(buf, n);
+                    else if (n == (int)sizeof(pkt_srv) && *(u32 *)buf == SRV_MAGIC) { if (((pkt_srv *)buf)->kind == 1) g_srv_ack = 1; }   /* 0.595 */
                     else if (n == (int)sizeof(pkt_lb) && *(u32 *)buf == LB_MAGIC) lb_recv(buf, n, &from);
                     else if (n == (int)sizeof(pkt_cs) && *(u32 *)buf == CS_MAGIC) cs_recv(buf, n);
                     else if (n == (int)sizeof(pkt_dead) && *(u32 *)buf == DEAD_MAGIC && g_in_race && g_role == 0) { if (!g_race_client_dead) { g_race_client_dead = 1; put("RACE: the client's Tommy died (during the race)\r\n"); } }   /* 0.297 */
@@ -15590,7 +15655,9 @@ static u32 WINAPI lobby_thread(void *arg) {
                         put(" dark="); putn((u32)g_dark); put(" leaving="); putn(g_leaving_t ? 1 : 0); put(" reload="); putn(g_reload_t ? 1 : 0); put(" cs_wait="); putn(g_cs_wait_t ? 1 : 0); put(")\r\n"); flush(); }
                 } else stall_logged = 0;
             }
-            if (g_role >= 0 && now - lastsend > 500) { lastsend = now; lb_send(1); }
+            if (g_role >= 0 && now - lastsend > 500) { lastsend = now; lb_send(1);
+                if (g_srv_on && g_role == 0 && g_sock != 0xFFFFFFFFu) {   /* 0.594: the host's hello keeps its place on the server */
+                    pkt_srv h; h.magic = SRV_MAGIC; h.kind = 0; h.port = (u32)g_net_port; h.ver = 594; sendto(g_sock, &h, sizeof(h), 0, &g_srv, sizeof(g_srv)); } }
             png_tick(now);   /* 0.592 */
             {   /* 0.592: the other player gone for 10 s in a game: dead link (no reconnect until the main menu) */
                 u32 pt = g_lb_peer_t, nw = GetTickCount();
@@ -15791,7 +15858,7 @@ static long WINAPI crash_veh(void *ep) {
         u32 v = *(u32 *)a;
         if ((v >= 0x00401000u && v < 0x00620000u) || (v >= g_mod_lo && v < g_mod_hi)) { put(" "); putx(v); if (v >= g_mod_lo && v < g_mod_hi) { put("(+"); putx(v - g_mod_lo); put(")"); } shown++; }
     }
-    put("\r\n  last: version 0.593, role "); putn((u32)g_role); put(", t="); putn(GetTickCount() - g_t0); put("\r\n");
+    put("\r\n  last: version 0.595, role "); putn((u32)g_role); put(", t="); putn(GetTickCount() - g_t0); put("\r\n");
     if (!g_diag && n == 1) {   /* 0.592: the lines just before the crash (dropped from the release log), once */
         put("  before the crash:\r\n");
         for (u32 j = 0; j < RING_N; j++) { u32 k = (g_ringi + j) % RING_N; if (!g_ringl[k]) continue;
@@ -15822,7 +15889,7 @@ static void start(HANDLE self) {
 
     char exe[300];
     exe[GetModuleFileNameA(0, exe, sizeof(exe) - 1)] = 0;
-    hrms(); put("coop_probe 0.593 pid="); putn(GetCurrentProcessId());
+    hrms(); put("coop_probe 0.595 pid="); putn(GetCurrentProcessId());
     put(" exe=\""); putsafe(exe, 299); put("\"\r\n");
 
     u32 base = (u32)GetModuleHandleA(0);
